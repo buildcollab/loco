@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 
 use super::entities::conversations;
 use crate::agui::context::ToolContext;
-use crate::agui::protocol::AguiEvent;
+use crate::agui::protocol::AgentEvent;
 use crate::agui::provider::{ToolKind, ToolSpec};
 use crate::agui::tool::{NoArgs, Tool, Tools};
 use crate::{Error, Result};
@@ -61,7 +61,7 @@ async fn store_state(ctx: &ToolContext, state: Value) -> Result<()> {
 async fn emit_snapshot(ctx: &ToolContext, state: &Value) {
     if let Some(sink) = ctx.sink() {
         let _ = sink
-            .emit(AguiEvent::StateSnapshot {
+            .emit(AgentEvent::StateSnapshot {
                 snapshot: state.clone(),
             })
             .await;
@@ -72,7 +72,7 @@ async fn emit_snapshot(ctx: &ToolContext, state: &Value) {
 async fn emit_delta(ctx: &ToolContext, delta: &Value) {
     if let Some(sink) = ctx.sink() {
         let _ = sink
-            .emit(AguiEvent::StateDelta {
+            .emit(AgentEvent::StateDelta {
                 delta: delta.clone(),
             })
             .await;

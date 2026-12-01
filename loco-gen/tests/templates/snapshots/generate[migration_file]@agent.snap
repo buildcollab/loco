@@ -138,27 +138,45 @@ impl MigrationTrait for Migration {
         )
         .await?;
 
-        // Run registry (multi-node run hub): one row per run. The owning node
-        // polls `cancel_requested` to stop a run; `last_seq` is the newest event
-        // sequence number.
+        // Runs: one row per run — its task record (state, result, pending
+        // interrupt, error; see `loco_rs::agui::task`) and the multi-node run
+        // hub's registry. The owning node polls `cancel_requested` to stop a
+        // run; `last_seq` is the newest event sequence number.
         create_table(
             m,
             "agent_runs",
             &[
                 ("id", ColType::PkAuto),
                 ("pid", ColType::UuidUniq),
-                ("run_id", ColType::String),
+                ("run_id", ColType::StringUniq),
                 ("conversation_id", ColType::IntegerNull),
                 ("status", ColType::String),
                 ("cancel_requested", ColType::BooleanWithDefault(false)),
                 ("last_seq", ColType::BigIntegerWithDefault(0)),
+                ("agent_id", ColType::StringNull),
+                ("scope", ColType::JsonBinaryNull),
+                ("subject", ColType::StringNull),
+                ("result", ColType::TextNull),
+                ("error", ColType::TextNull),
+                ("interrupt", ColType::JsonBinaryNull),
+                ("resumed_by", ColType::StringNull),
+                ("finished_at", ColType::TimestampWithTimeZoneNull),
             ],
             &[],
+        )
+        .await?;
+        m.create_index(
+            Index::create()
+                .name("idx_agent_runs_conversation")
+                .table(Alias::new("agent_runs"))
+                .col(Alias::new("conversation_id"))
+                .to_owned(),
         )
         .await?;
 
         // Run events (multi-node run hub replay): the ordered per-run event log.
         // A reconnecting client replays `seq > since` from here, then tails live.
+        // `(run_id, seq)` is unique: a sequence number is assigned once.
         create_table(
             m,
             "agent_events",
@@ -171,6 +189,16 @@ impl MigrationTrait for Migration {
                 ("payload", ColType::JsonBinaryNull),
             ],
             &[],
+        )
+        .await?;
+        m.create_index(
+            Index::create()
+                .name("idx_agent_events_run_seq")
+                .table(Alias::new("agent_events"))
+                .col(Alias::new("run_id"))
+                .col(Alias::new("seq"))
+                .unique()
+                .to_owned(),
         )
         .await?;
 

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use crate::agui::protocol::AguiEvent;
+use crate::agui::protocol::AgentEvent;
 use crate::agui::provider::Provider;
 use crate::agui::runtime::{run_turn, AllowAll, RunParams, ToolExecutor};
 use crate::agui::subagent::InMemoryStore;
@@ -84,12 +84,12 @@ struct TrajectorySink {
 
 #[async_trait]
 impl EventSink for TrajectorySink {
-    async fn emit(&self, ev: AguiEvent) -> Result<()> {
+    async fn emit(&self, ev: AgentEvent) -> Result<()> {
         match ev {
-            AguiEvent::ToolCallStart { tool_call_name, .. } => {
+            AgentEvent::ToolCallStart { tool_call_name, .. } => {
                 self.tools.lock().unwrap().push(tool_call_name);
             }
-            AguiEvent::TextMessageContent { delta, .. } => {
+            AgentEvent::TextMessageContent { delta, .. } => {
                 self.text.lock().unwrap().push_str(&delta);
             }
             _ => {}

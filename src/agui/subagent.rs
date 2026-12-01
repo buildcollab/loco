@@ -732,7 +732,7 @@ mod tests {
     use super::*;
     use crate::agui::provider::StubProvider;
     use crate::agui::transport::EventSink;
-    use crate::agui::AguiEvent;
+    use crate::agui::AgentEvent;
     use std::sync::Mutex as StdMutex;
 
     // A local read tool for subagents.
@@ -920,7 +920,7 @@ mod tests {
     struct CollectSink(StdMutex<Vec<String>>);
     #[async_trait]
     impl EventSink for CollectSink {
-        async fn emit(&self, ev: AguiEvent) -> Result<()> {
+        async fn emit(&self, ev: AgentEvent) -> Result<()> {
             self.0.lock().unwrap().push(ev.event_name().to_string());
             Ok(())
         }

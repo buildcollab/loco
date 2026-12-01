@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agui::context::{MemoryStore, NewMemory, ToolContext};
-use crate::agui::protocol::AguiEvent;
+use crate::agui::protocol::AgentEvent;
 use crate::agui::provider::{ToolKind, ToolSpec};
 use crate::agui::tool::{Tool, Tools};
 use crate::{Error, Result};
@@ -157,7 +157,7 @@ impl Tool for Cite {
         let citation = json!({ "text": args.text, "source": args.source, "url": args.url });
         if let Some(sink) = ctx.sink() {
             let _ = sink
-                .emit(AguiEvent::Custom {
+                .emit(AgentEvent::Custom {
                     name: "citation".to_string(),
                     value: citation.clone(),
                 })

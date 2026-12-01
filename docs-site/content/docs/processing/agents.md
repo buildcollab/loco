@@ -148,6 +148,8 @@ That gives you, under `/api`:
 | `POST /conversations/{pid}/run`              | start a run (SSE, resumable)             |
 | `GET  /conversations/{pid}/stream?since=N`   | resume the live stream                   |
 | `POST /conversations/{pid}/cancel`           | stop the active run                      |
+| `GET  /conversations/{pid}/tasks`            | the conversation's runs as [tasks](#tasks-the-state-of-a-run) |
+| `GET  /conversations/{pid}/tasks/{run_id}`   | one run's state and result               |
 
 Start a run by POSTing an AG-UI `RunAgentInput` body:
 
@@ -162,6 +164,11 @@ POST /api/conversations/{pid}/run
 
 The response is an SSE stream of AG-UI events (`TEXT_MESSAGE_CONTENT`,
 `TOOL_CALL_*`, `RUN_FINISHED`, ...).
+
+Inside the framework these are `agui::AgentEvent` values — the run loop's own,
+protocol-neutral event type. Its JSON form is the AG-UI event shape, which is
+what the SSE transport sends and the run hub logs; `AguiEvent` remains as an
+alias. An event read back from the log decodes with `HubEvent::to_event()`.
 
 ## Run hub: resumable & cancellable streams
 
@@ -185,7 +192,58 @@ Two properties fall out of this:
 | `postgres` | `DbRunHub`         | Multi-node — same, over Postgres.                           |
 
 With a DB-backed hub any node can serve a reconnect, because the event log lives
-in the database rather than one process's memory.
+in the database rather than one process's memory. Both DB-backed kinds tail the
+log by polling it. Sequence numbers continue from the log, so a run picked up
+again (a retried worker job, another node) appends rather than restarting at 1.
+
+## Tasks: the state of a run
+
+Every run has a **task record** — a row in `agent_runs` holding which agent ran
+for which conversation, the run's state, and what it settled with:
+
+| State            | Meaning                                                        |
+|------------------|----------------------------------------------------------------|
+| `submitted`      | accepted, not yet picked up (e.g. waiting on the worker queue) |
+| `working`        | the run loop is producing                                      |
+| `input_required` | paused on an interrupt (approval gate / `ask_user`); `interrupt` holds it |
+| `completed`      | finished; `result` holds the assistant text                    |
+| `failed`         | errored; `error` holds the message                             |
+| `canceled`       | stopped by a cancel                                            |
+
+The record is kept in step with the run's events, whichever hub backend and
+execution mode you use. Read it over HTTP (`GET /conversations/{pid}/tasks/{run_id}`)
+or in code:
+
+```rust
+use loco_rs::agui::task::{self, TaskFilter, TaskState};
+
+let t = task::get(&ctx.db, &run_id).await?.ok_or(Error::NotFound)?;
+match t.state {
+    TaskState::Completed => println!("{}", t.result.unwrap_or_default()),
+    TaskState::InputRequired => println!("waiting on {:?}", t.interrupt),
+    TaskState::Failed => println!("failed: {:?}", t.error),
+    _ => {}
+}
+
+// everything still waiting on a person, newest first
+let waiting = task::list(&ctx.db, &TaskFilter {
+    state: Some(TaskState::InputRequired), ..Default::default()
+}, 0, 50).await?;
+```
+
+Answering an interrupt starts a new run. The paused task is then closed as
+`completed`, and its `resumed_by` names the run that continues it.
+
+A run that cannot start at all — its agent is no longer registered, its prompt
+cannot be built — fails its task and emits `RUN_ERROR` like any other failure,
+so a client tailing the stream is not left waiting.
+
+> **Upgrading an existing app:** the task record adds columns to `agent_runs`.
+> Add a migration before upgrading: nullable `agent_id` (string), `scope`
+> (JSONB), `subject` (string), `result` (text), `error` (text), `interrupt`
+> (JSONB), `resumed_by` (string) and `finished_at` (timestamptz). New apps get
+> them from `cargo loco generate agent`, along with a unique index on
+> `agent_events (run_id, seq)`.
 
 ## Durable execution (background workers)
 
@@ -268,20 +326,21 @@ let run = start_run(
 
 `start_run` opens a fresh conversation for the agent, seeds the prompt, and
 dispatches the run — **durably onto the worker queue when `agui.execution=worker`,
-otherwise inline**. It returns the conversation and run ids so you can read the
-result afterward:
+otherwise inline**. It returns the conversation and run ids so you can check on
+the run afterward through its [task](#tasks-the-state-of-a-run):
 
 ```rust
-// later — the agent's reply is the final assistant message
-let messages = messages::Entity::find()
-    .filter(messages::Column::ConversationId.eq(run.conversation_id))
-    .all(&ctx.db).await?;
+// later — has it finished, and with what?
+let t = loco_rs::agui::task::get(&ctx.db, &run.run_id).await?.ok_or(Error::NotFound)?;
+if t.state == loco_rs::agui::TaskState::Completed {
+    let reply = t.result.unwrap_or_default();
+}
 ```
 
 Two idiomatic ways to consume the result:
 
-- **Read the reply** from `messages` once the run finishes (poll, or subscribe
-  to the run's stream with the returned `run_id`).
+- **Poll the task** until it settles and read its `result` (or subscribe to the
+  run's stream with the returned `run_id`).
 - **Produce an artifact** — have the agent call the built-in `create_artifact`
   tool (see [Artifacts](#tool-context-artifacts-tenancy--tokens) below). The
   deliverable persists on the `artifacts` table and is fetchable at

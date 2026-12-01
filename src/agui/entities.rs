@@ -10,7 +10,8 @@
 //! The shapes mirror the generated `agent` migration exactly. Rows carry the
 //! framework-managed `created_at` / `updated_at` timestamp columns in the
 //! database; they are intentionally omitted here because the run-loop never
-//! reads them and the database supplies their defaults on insert.
+//! reads them and the database supplies their defaults on insert (the one
+//! exception is `agent_runs.created_at`, which the task record exposes).
 
 #![allow(clippy::doc_markdown)]
 
@@ -140,7 +141,8 @@ pub mod context_items {
 }
 
 pub mod agent_runs {
-    //! Run registry for the multi-node run hub: one row per run.
+    //! One row per run — the run's **task record** (see
+    //! [`task`](crate::agui::task)) and the multi-node run hub's registry.
     use sea_orm::entity::prelude::*;
 
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, serde::Serialize)]
@@ -152,11 +154,36 @@ pub mod agent_runs {
         pub pid: Uuid,
         pub run_id: String,
         pub conversation_id: Option<i32>,
+        /// The task state, in its stored form (see
+        /// [`TaskState`](crate::agui::task::TaskState)).
         pub status: String,
         /// Cross-node cancel flag; the owning node polls it and flips its token.
         pub cancel_requested: bool,
-        /// Newest published event sequence number.
+        /// Newest published event sequence number (written when the run's
+        /// stream is finished).
         pub last_seq: i64,
+        /// The agent's registry name.
+        pub agent_id: Option<String>,
+        /// Tenancy value copied from the conversation when the run was submitted.
+        #[sea_orm(column_type = "JsonBinary", nullable)]
+        pub scope: Option<Json>,
+        /// The principal subject that started the run, if authenticated.
+        pub subject: Option<String>,
+        /// The assistant text the run produced.
+        #[sea_orm(column_type = "Text", nullable)]
+        pub result: Option<String>,
+        /// The failure message when the run errored.
+        #[sea_orm(column_type = "Text", nullable)]
+        pub error: Option<String>,
+        /// The pending interrupt while the run awaits input.
+        #[sea_orm(column_type = "JsonBinary", nullable)]
+        pub interrupt: Option<Json>,
+        /// The run that continued this one after its interrupt was answered.
+        pub resumed_by: Option<String>,
+        /// When the run reached a terminal state.
+        pub finished_at: Option<DateTimeWithTimeZone>,
+        /// When the run was submitted (database default on insert).
+        pub created_at: DateTimeWithTimeZone,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

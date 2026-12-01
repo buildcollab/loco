@@ -28,6 +28,8 @@
 //! POST conversations/{pid}/run               start a run (SSE, resumable)
 //! GET  conversations/{pid}/stream?since=N     resume the live stream
 //! POST conversations/{pid}/cancel            stop the active run
+//! GET  conversations/{pid}/tasks             the conversation's runs as tasks
+//! GET  conversations/{pid}/tasks/{run_id}    one run's state + result
 //! ```
 
 use std::sync::Arc;
@@ -43,6 +45,7 @@ use super::entities::{artifacts, context_items, conversations, messages};
 use super::hub::run_hub;
 use super::protocol::RunAgentInput;
 use super::scope::{NoScope, ScopeResolver};
+use super::task::{self, TaskFilter, TaskState};
 use super::transport::hub_sse_response;
 use super::worker::{dispatch_run, RunArgs};
 use crate::app::AppContext;
@@ -391,6 +394,52 @@ async fn cancel(
     format::empty()
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TaskListQuery {
+    /// Zero-based page (newest tasks first).
+    #[serde(default)]
+    pub page: u64,
+    /// Page size; defaults to 20, capped at [`task::MAX_PAGE_SIZE`].
+    #[serde(default)]
+    pub page_size: Option<u64>,
+    /// Only tasks in this state (`submitted`, `working`, `input_required`,
+    /// `completed`, `failed`, `canceled`).
+    #[serde(default)]
+    pub state: Option<TaskState>,
+}
+
+/// The conversation's runs as [tasks](super::task), newest first — each with
+/// its state and, once settled, its result / pending interrupt / error.
+async fn list_tasks(
+    Path(conversation_pid): Path<String>,
+    State(ctx): State<AppContext>,
+    scope: ReqScope,
+    Query(q): Query<TaskListQuery>,
+) -> Result<Response> {
+    let conversation = find_conversation(&ctx, &conversation_pid, scope.filter.as_ref()).await?;
+    let filter = TaskFilter {
+        conversation_id: Some(conversation.id),
+        state: q.state,
+        ..Default::default()
+    };
+    format::json(task::list(&ctx.db, &filter, q.page, q.page_size.unwrap_or(20)).await?)
+}
+
+/// One run's task — the polling endpoint for a run started without a client
+/// attached. 404 unless the run belongs to this (in-scope) conversation.
+async fn get_task(
+    Path((conversation_pid, run_id)): Path<(String, String)>,
+    State(ctx): State<AppContext>,
+    scope: ReqScope,
+) -> Result<Response> {
+    let conversation = find_conversation(&ctx, &conversation_pid, scope.filter.as_ref()).await?;
+    let found = task::get(&ctx.db, &run_id)
+        .await?
+        .filter(|t| t.conversation_id == Some(conversation.id))
+        .ok_or(Error::NotFound)?;
+    format::json(found)
+}
+
 /// Build the agent routes, capturing the app's agent `registry` in an extension
 /// layer so the handlers can resolve an agent by id. Conversations are unscoped
 /// ([`NoScope`]). Mount with
@@ -435,6 +484,11 @@ pub fn routes_with_scope(registry: Arc<AgentRegistry>, scope: Arc<dyn ScopeResol
         .add("conversations/{conversation_pid}/run", post(run))
         .add("conversations/{conversation_pid}/stream", get(stream))
         .add("conversations/{conversation_pid}/cancel", post(cancel))
+        .add("conversations/{conversation_pid}/tasks", get(list_tasks))
+        .add(
+            "conversations/{conversation_pid}/tasks/{run_id}",
+            get(get_task),
+        )
         .layer(Extension(registry))
         .layer(Extension(scope))
 }

@@ -34,7 +34,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agui::agent::{AgentCtx, Principal};
-use crate::agui::protocol::AguiEvent;
+use crate::agui::protocol::AgentEvent;
 use crate::agui::transport::EventSink;
 use crate::app::AppContext;
 use crate::{Error, Result};
@@ -268,7 +268,7 @@ impl ToolContext {
     pub async fn progress(&self, message: impl Into<String>) {
         if let Some(sink) = &self.sink {
             let _ = sink
-                .emit(AguiEvent::Custom {
+                .emit(AgentEvent::Custom {
                     name: "tool_progress".to_string(),
                     value: json!({ "runId": self.run_id, "message": message.into() }),
                 })
@@ -281,7 +281,7 @@ impl ToolContext {
     pub async fn emit(&self, name: impl Into<String>, value: Value) {
         if let Some(sink) = &self.sink {
             let _ = sink
-                .emit(AguiEvent::Custom {
+                .emit(AgentEvent::Custom {
                     name: name.into(),
                     value,
                 })

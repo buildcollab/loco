@@ -12,7 +12,9 @@
 //!
 //! ## Pieces
 //!
-//! - [`protocol`] — AG-UI wire event types + message-part builders.
+//! - [`event`] — [`AgentEvent`], the protocol-neutral event the run-loop emits
+//!   (its JSON form is the AG-UI event shape).
+//! - [`protocol`] — AG-UI request bodies + message-part builders.
 //! - [`provider`] — the [`provider::Provider`] LLM abstraction, an
 //!   OpenRouter-backed [`provider::RigProvider`], and a network-free
 //!   [`provider::StubProvider`].
@@ -48,6 +50,8 @@
 //! - [`controller::routes`] — the reusable HTTP router (list / open / run /
 //!   stream / cancel).
 //! - [`worker`] — durable, background-worker-driven runs (`agui.execution`).
+//! - [`task`] — the task record: each run's durable state and outcome
+//!   ([`AgentTask`], [`TaskState`]), kept in step with its events.
 //!
 //! `cargo loco generate agent <name>` now scaffolds only the migration and the
 //! per-agent modules (prompt / tools / hooks) plus a one-line controller that
@@ -77,6 +81,7 @@ pub mod agent;
 pub mod artifact;
 pub mod context;
 pub mod eval;
+pub mod event;
 pub mod guardrail;
 pub mod hub;
 pub mod interact;
@@ -107,6 +112,8 @@ pub mod state_tool;
 #[cfg(feature = "with-db")]
 pub mod store;
 #[cfg(feature = "with-db")]
+pub mod task;
+#[cfg(feature = "with-db")]
 pub mod worker;
 
 // Flat re-exports for ergonomic `use loco_rs::agui::{...}`.
@@ -121,6 +128,7 @@ pub use context::{
 #[cfg(feature = "with-db")]
 pub use context_tool::builtin_context_tools;
 pub use eval::{run_case, run_suite, EvalCase, EvalOutcome};
+pub use event::AgentEvent;
 pub use guardrail::{BudgetLimiter, Guardrail, NoGuardrail, TokenBudget, Unlimited};
 pub use hub::{
     channel_stream, in_memory, HubEvent, HubEventStream, HubSink, InMemoryRunHub, RunHandle,
@@ -141,6 +149,8 @@ pub use service::{
 pub use state_tool::builtin_state_tools;
 #[cfg(feature = "with-db")]
 pub use store::{DbArtifactStore, DbMemoryStore, DbStore};
+#[cfg(feature = "with-db")]
+pub use task::{AgentTask, NewTask, TaskFilter, TaskSink, TaskState};
 #[cfg(feature = "with-db")]
 pub use worker::{
     dispatch_run, execute, spawn_inline, start_run, RunAgentJob, RunArgs, StartedRun,

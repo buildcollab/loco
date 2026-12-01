@@ -32,7 +32,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use crate::agui::protocol::AguiEvent;
+use crate::agui::protocol::AgentEvent;
 use crate::agui::transport::EventSink;
 use crate::Result;
 
@@ -41,8 +41,8 @@ pub const DEFAULT_BUFFER_CAP: usize = 1024;
 
 /// A pre-serialized protocol event with its per-run sequence number. Using a
 /// serialized form (name + JSON) lets every backend — in-memory or DB — carry
-/// events uniformly without round-tripping through [`AguiEvent`]
-/// (which is serialize-only).
+/// events uniformly; [`HubEvent::to_event`] decodes one back when a consumer
+/// needs the typed [`AgentEvent`].
 #[derive(Debug, Clone)]
 pub struct HubEvent {
     /// Monotonic per-run sequence number (starts at 1). The SSE `id:`.
@@ -54,14 +54,22 @@ pub struct HubEvent {
 }
 
 impl HubEvent {
-    /// Serialize an [`AguiEvent`] into a numbered hub event.
+    /// Serialize an [`AgentEvent`] into a numbered hub event.
     #[must_use]
-    pub fn from_event(seq: u64, ev: &AguiEvent) -> Self {
+    pub fn from_event(seq: u64, ev: &AgentEvent) -> Self {
         Self {
             seq,
             name: ev.event_name().to_string(),
             data: serde_json::to_value(ev).unwrap_or(Value::Null),
         }
+    }
+
+    /// Decode the logged payload back into an [`AgentEvent`], so a consumer of
+    /// the event log (a replay, another protocol's projection) can work with
+    /// typed events. `None` if the payload is not a known event.
+    #[must_use]
+    pub fn to_event(&self) -> Option<AgentEvent> {
+        serde_json::from_value(self.data.clone()).ok()
     }
 }
 
@@ -93,7 +101,7 @@ pub trait RunHub: Send + Sync {
     ///
     /// # Errors
     /// Backend errors propagate.
-    async fn publish(&self, run_id: &str, ev: &AguiEvent) -> Result<()>;
+    async fn publish(&self, run_id: &str, ev: &AgentEvent) -> Result<()>;
 
     /// Subscribe to a run from just after `since` (0 = from the start): replay
     /// buffered events with `seq > since`, then tail live ones.
@@ -123,7 +131,7 @@ impl<T: ?Sized + RunHub> RunHub for Arc<T> {
     async fn start(&self, run_id: &str) -> Result<RunHandle> {
         (**self).start(run_id).await
     }
-    async fn publish(&self, run_id: &str, ev: &AguiEvent) -> Result<()> {
+    async fn publish(&self, run_id: &str, ev: &AgentEvent) -> Result<()> {
         (**self).publish(run_id, ev).await
     }
     async fn subscribe(&self, run_id: &str, since: u64) -> Result<HubEventStream> {
@@ -161,7 +169,7 @@ impl HubSink {
 
 #[async_trait]
 impl EventSink for HubSink {
-    async fn emit(&self, ev: AguiEvent) -> Result<()> {
+    async fn emit(&self, ev: AgentEvent) -> Result<()> {
         // Publish failures (e.g. a transient DB error) are logged but do not
         // abort the run — losing one buffered frame must not kill generation.
         if let Err(e) = self.hub.publish(&self.run_id, &ev).await {
@@ -241,7 +249,7 @@ impl RunHub for InMemoryRunHub {
         })
     }
 
-    async fn publish(&self, run_id: &str, ev: &AguiEvent) -> Result<()> {
+    async fn publish(&self, run_id: &str, ev: &AgentEvent) -> Result<()> {
         let mut runs = self.inner.runs.lock().expect("run hub mutex");
         let Some(state) = runs.get_mut(run_id) else {
             // Run not registered (already finished/GC'd) — drop silently.
@@ -351,13 +359,14 @@ pub fn in_memory() -> Arc<dyn RunHub> {
 #[cfg(feature = "with-db")]
 mod db {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use sea_orm::sea_query::Expr;
     use sea_orm::{
-        ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel,
-        QueryFilter, QueryOrder, Set,
+        ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+        Set,
     };
     use serde_json::Value;
     use tokio_util::sync::CancellationToken;
@@ -365,7 +374,8 @@ mod db {
 
     use super::{channel_stream, HubEvent, HubEventStream, RunHandle, RunHub};
     use crate::agui::entities::{agent_events, agent_runs};
-    use crate::agui::protocol::AguiEvent;
+    use crate::agui::protocol::AgentEvent;
+    use crate::agui::task::{self, TaskState};
     use crate::app::AppContext;
     use crate::config::HubConfig;
     use crate::Result;
@@ -402,10 +412,44 @@ mod db {
     /// is by polling the shared tables, so any node can serve a reconnect (and a
     /// [worker](crate::agui::worker) on one node can drive a run that a web node
     /// streams).
+    ///
+    /// The `agent_runs` row is the run's [task record](crate::agui::task). Its
+    /// state is written by whoever drives the run (the
+    /// [`TaskSink`](crate::agui::task::TaskSink)); this hub only reads it to
+    /// know when a stream has ended, and closes a run nobody settled in
+    /// [`finish`](RunHub::finish).
     pub struct DbRunHub {
         db: DatabaseConnection,
-        /// Per-run publish sequence (only the owning node publishes a given run).
-        seqs: Mutex<HashMap<String, i64>>,
+        /// Last sequence number this node assigned, per run it is producing.
+        /// Seeded from the event log on a run's first publish here, so a run
+        /// picked up again (a retried job, another node) continues the log
+        /// instead of restarting at 1.
+        seqs: tokio::sync::Mutex<HashMap<String, i64>>,
+    }
+
+    /// The highest sequence number logged for `run_id` (0 when none).
+    async fn last_logged_seq(db: &DatabaseConnection, run_id: &str) -> Result<i64> {
+        Ok(agent_events::Entity::find()
+            .filter(agent_events::Column::RunId.eq(run_id))
+            .order_by_desc(agent_events::Column::Seq)
+            .one(db)
+            .await?
+            .map_or(0, |e| e.seq))
+    }
+
+    async fn find_run(db: &DatabaseConnection, run_id: &str) -> Option<agent_runs::Model> {
+        agent_runs::Entity::find()
+            .filter(agent_runs::Column::RunId.eq(run_id))
+            .order_by_desc(agent_runs::Column::Id)
+            .one(db)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Whether the run's stream has ended: its task settled, or there is no run.
+    fn stream_ended(row: Option<&agent_runs::Model>) -> bool {
+        row.is_none_or(|r| TaskState::from_stored(&r.status).is_settled())
     }
 
     impl DbRunHub {
@@ -414,7 +458,7 @@ mod db {
         pub fn new(db: DatabaseConnection) -> Self {
             Self {
                 db,
-                seqs: Mutex::new(HashMap::new()),
+                seqs: tokio::sync::Mutex::new(HashMap::new()),
             }
         }
     }
@@ -422,15 +466,13 @@ mod db {
     #[async_trait]
     impl RunHub for DbRunHub {
         async fn start(&self, run_id: &str) -> Result<RunHandle> {
-            let existing = agent_runs::Entity::find()
-                .filter(agent_runs::Column::RunId.eq(run_id))
-                .one(&self.db)
-                .await?;
-            if existing.is_none() {
+            // A run normally already has its task row (`task::submit`); a caller
+            // using the hub on its own gets a bare one.
+            if find_run(&self.db, run_id).await.is_none() {
                 agent_runs::ActiveModel {
                     pid: Set(Uuid::new_v4()),
                     run_id: Set(run_id.to_string()),
-                    status: Set("running".to_string()),
+                    status: Set(TaskState::Working.as_stored().to_string()),
                     cancel_requested: Set(false),
                     last_seq: Set(0),
                     ..Default::default()
@@ -438,10 +480,9 @@ mod db {
                 .insert(&self.db)
                 .await?;
             }
-            self.seqs
-                .lock()
-                .expect("seqs mutex")
-                .insert(run_id.to_string(), 0);
+            // Forget any sequence left from an earlier attempt on this node; the
+            // next publish re-seeds from the log.
+            self.seqs.lock().await.remove(run_id);
 
             // Poll for a cross-node cancel request; flip the local token when seen.
             let cancel = CancellationToken::new();
@@ -454,29 +495,16 @@ mod db {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(1000)).await;
-                    let row = agent_runs::Entity::find()
-                        .filter(agent_runs::Column::RunId.eq(&rid))
-                        .one(&db)
-                        .await
-                        .ok()
-                        .flatten();
-                    match row {
-                        Some(r) if r.cancel_requested => {
-                            poll_token.cancel();
-                            break;
-                        }
-                        // The run finished (possibly on another node). Stop
-                        // polling so a node that only created the row — e.g. a
-                        // web node in worker mode — doesn't leak this task.
-                        Some(r)
-                            if matches!(
-                                r.status.as_str(),
-                                "complete" | "errored" | "cancelled"
-                            ) =>
-                        {
-                            break;
-                        }
-                        _ => {}
+                    let row = find_run(&db, &rid).await;
+                    if row.as_ref().is_some_and(|r| r.cancel_requested) {
+                        poll_token.cancel();
+                        break;
+                    }
+                    // The run settled (possibly on another node). Stop polling
+                    // so a node that only registered the run — e.g. a web node
+                    // in worker mode — doesn't leak this task.
+                    if row.is_some() && stream_ended(row.as_ref()) {
+                        break;
                     }
                 }
             });
@@ -487,33 +515,27 @@ mod db {
             })
         }
 
-        async fn publish(&self, run_id: &str, ev: &AguiEvent) -> Result<()> {
+        async fn publish(&self, run_id: &str, ev: &AgentEvent) -> Result<()> {
             let seq = {
-                let mut m = self.seqs.lock().expect("seqs mutex");
-                let e = m.entry(run_id.to_string()).or_insert(0);
-                *e += 1;
-                *e
+                let mut seqs = self.seqs.lock().await;
+                let last = match seqs.get(run_id) {
+                    Some(last) => *last,
+                    None => last_logged_seq(&self.db, run_id).await?,
+                };
+                seqs.insert(run_id.to_string(), last + 1);
+                last + 1
             };
             let he = HubEvent::from_event(seq as u64, ev);
             agent_events::ActiveModel {
                 pid: Set(Uuid::new_v4()),
                 run_id: Set(run_id.to_string()),
                 seq: Set(seq),
-                name: Set(he.name.clone()),
-                payload: Set(Some(he.data.clone())),
+                name: Set(he.name),
+                payload: Set(Some(he.data)),
                 ..Default::default()
             }
             .insert(&self.db)
             .await?;
-            if let Some(row) = agent_runs::Entity::find()
-                .filter(agent_runs::Column::RunId.eq(run_id))
-                .one(&self.db)
-                .await?
-            {
-                let mut am = row.into_active_model();
-                am.last_seq = Set(seq);
-                am.update(&self.db).await?;
-            }
             Ok(())
         }
 
@@ -524,6 +546,9 @@ mod db {
             tokio::spawn(async move {
                 let mut last = i64::try_from(since).unwrap_or(0);
                 loop {
+                    // Read the run's state *before* the events: if it has
+                    // already settled, every event it produced is in this read.
+                    let ended = stream_ended(find_run(&db, &rid).await.as_ref());
                     let events = agent_events::Entity::find()
                         .filter(agent_events::Column::RunId.eq(&rid))
                         .filter(agent_events::Column::Seq.gt(last))
@@ -542,35 +567,8 @@ mod db {
                             return; // client gone
                         }
                     }
-                    let run_row = agent_runs::Entity::find()
-                        .filter(agent_runs::Column::RunId.eq(&rid))
-                        .one(&db)
-                        .await
-                        .ok()
-                        .flatten();
-                    let done = match run_row {
-                        Some(r) => {
-                            matches!(r.status.as_str(), "complete" | "errored" | "cancelled")
-                        }
-                        None => true,
-                    };
-                    if done {
-                        // Final drain to catch events written just before terminal.
-                        let tail = agent_events::Entity::find()
-                            .filter(agent_events::Column::RunId.eq(&rid))
-                            .filter(agent_events::Column::Seq.gt(last))
-                            .order_by_asc(agent_events::Column::Seq)
-                            .all(&db)
-                            .await
-                            .unwrap_or_default();
-                        for e in tail {
-                            let he = HubEvent {
-                                seq: e.seq as u64,
-                                name: e.name,
-                                data: e.payload.unwrap_or(Value::Null),
-                            };
-                            let _ = tx.send(he).await;
-                        }
+                    // Also stop when the client went away during a quiet spell.
+                    if ended || tx.is_closed() {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -580,33 +578,40 @@ mod db {
         }
 
         async fn cancel(&self, run_id: &str) -> Result<bool> {
-            let Some(row) = agent_runs::Entity::find()
-                .filter(agent_runs::Column::RunId.eq(run_id))
-                .one(&self.db)
-                .await?
-            else {
-                return Ok(false);
-            };
-            let mut am = row.into_active_model();
-            am.cancel_requested = Set(true);
-            am.status = Set("cancelling".to_string());
-            am.update(&self.db).await?;
-            Ok(true)
+            task::request_cancel(&self.db, run_id).await
         }
 
         async fn finish(&self, run_id: &str) -> Result<()> {
-            self.seqs.lock().expect("seqs mutex").remove(run_id);
-            if let Some(row) = agent_runs::Entity::find()
-                .filter(agent_runs::Column::RunId.eq(run_id))
-                .one(&self.db)
-                .await?
-            {
-                // Don't overwrite a cancelling/terminal status with "complete".
-                if !matches!(row.status.as_str(), "cancelling" | "cancelled" | "errored") {
-                    let mut am = row.into_active_model();
-                    am.status = Set("complete".to_string());
-                    am.update(&self.db).await?;
-                }
+            let produced = self.seqs.lock().await.remove(run_id);
+            if let Some(seq) = produced {
+                agent_runs::Entity::update_many()
+                    .col_expr(agent_runs::Column::LastSeq, Expr::value(seq))
+                    .filter(agent_runs::Column::RunId.eq(run_id))
+                    .exec(&self.db)
+                    .await?;
+            }
+            // Close a run whose driver never reported an outcome, so its
+            // subscribers stop tailing. A settled run is left as it is.
+            for (from, to) in [
+                (
+                    vec![
+                        TaskState::Submitted.as_stored(),
+                        TaskState::Working.as_stored(),
+                    ],
+                    TaskState::Completed,
+                ),
+                (vec![task::CANCELLING], TaskState::Canceled),
+            ] {
+                agent_runs::Entity::update_many()
+                    .col_expr(agent_runs::Column::Status, Expr::value(to.as_stored()))
+                    .col_expr(
+                        agent_runs::Column::FinishedAt,
+                        Expr::value(chrono::Utc::now().fixed_offset()),
+                    )
+                    .filter(agent_runs::Column::RunId.eq(run_id))
+                    .filter(agent_runs::Column::Status.is_in(from))
+                    .exec(&self.db)
+                    .await?;
             }
             Ok(())
         }
@@ -619,10 +624,10 @@ pub use db::{run_hub, DbRunHub};
 #[cfg(all(test, feature = "agui"))]
 mod tests {
     use super::*;
-    use crate::agui::protocol::{AguiEvent, RunOutcome};
+    use crate::agui::protocol::{AgentEvent, RunOutcome};
 
-    fn text(delta: &str) -> AguiEvent {
-        AguiEvent::TextMessageContent {
+    fn text(delta: &str) -> AgentEvent {
+        AgentEvent::TextMessageContent {
             message_id: "m1".into(),
             delta: delta.into(),
         }
@@ -674,7 +679,7 @@ mod tests {
         let hub: Arc<dyn RunHub> = Arc::new(InMemoryRunHub::default());
         hub.start("r1").await.unwrap();
         let sink = HubSink::new(hub.clone(), "r1");
-        sink.emit(AguiEvent::RunFinished {
+        sink.emit(AgentEvent::RunFinished {
             thread_id: "t".into(),
             run_id: "r1".into(),
             outcome: RunOutcome::Success,
@@ -684,5 +689,108 @@ mod tests {
         .unwrap();
         let mut stream = hub.subscribe("r1", 0).await.unwrap();
         assert_eq!(stream.next().await.unwrap().name, "RUN_FINISHED");
+    }
+
+    #[cfg(feature = "with-db")]
+    mod db {
+        use std::time::Duration;
+
+        use futures_util::StreamExt;
+
+        use super::text;
+        use crate::agui::hub::{DbRunHub, HubEvent, RunHub};
+        use crate::agui::protocol::{AgentEvent, RunOutcome};
+        use crate::agui::task::{self, tests::db_with_run_tables, NewTask, TaskSink, TaskState};
+        use crate::agui::transport::EventSink;
+        use crate::agui::HubSink;
+
+        async fn collect(hub: &DbRunHub, run_id: &str, since: u64) -> Vec<HubEvent> {
+            let stream = hub.subscribe(run_id, since).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), stream.collect::<Vec<_>>())
+                .await
+                .expect("stream ends once the run settles")
+        }
+
+        #[tokio::test]
+        async fn a_run_picked_up_again_continues_the_sequence() {
+            let db = db_with_run_tables().await;
+            // First attempt publishes two events and dies without finishing.
+            let first = DbRunHub::new(db.clone());
+            first.start("r").await.unwrap();
+            first.publish("r", &text("a")).await.unwrap();
+            first.publish("r", &text("b")).await.unwrap();
+
+            // The retry — on another node, or after `start` on the same one.
+            for hub in [DbRunHub::new(db.clone()), first] {
+                hub.start("r").await.unwrap();
+                hub.publish("r", &text("c")).await.unwrap();
+            }
+            let retry = DbRunHub::new(db);
+            retry.finish("r").await.unwrap();
+
+            let seqs: Vec<u64> = collect(&retry, "r", 0)
+                .await
+                .iter()
+                .map(|e| e.seq)
+                .collect();
+            assert_eq!(seqs, [1, 2, 3, 4]);
+        }
+
+        #[tokio::test]
+        async fn finish_closes_a_run_nobody_settled() {
+            let db = db_with_run_tables().await;
+            let hub = DbRunHub::new(db.clone());
+            hub.start("plain").await.unwrap();
+            hub.publish("plain", &text("x")).await.unwrap();
+            hub.finish("plain").await.unwrap();
+            let task = task::get(&db, "plain").await.unwrap().unwrap();
+            assert_eq!(task.state, TaskState::Completed);
+
+            hub.start("stopped").await.unwrap();
+            assert!(hub.cancel("stopped").await.unwrap());
+            hub.finish("stopped").await.unwrap();
+            let task = task::get(&db, "stopped").await.unwrap().unwrap();
+            assert_eq!(task.state, TaskState::Canceled);
+            // A cancel after the fact changes nothing.
+            assert!(!hub.cancel("stopped").await.unwrap());
+        }
+
+        #[tokio::test]
+        async fn stream_ends_when_the_run_pauses_for_input() {
+            let db = db_with_run_tables().await;
+            task::submit(
+                &db,
+                NewTask {
+                    run_id: "ask".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let hub = std::sync::Arc::new(DbRunHub::new(db.clone()));
+            hub.start("ask").await.unwrap();
+            let sink = TaskSink::new(HubSink::new(hub.clone(), "ask"), db.clone(), "ask");
+            sink.emit(text("need approval")).await.unwrap();
+            sink.emit(AgentEvent::RunFinished {
+                thread_id: "t".into(),
+                run_id: "ask".into(),
+                outcome: RunOutcome::Interrupt,
+                interrupt: None,
+            })
+            .await
+            .unwrap();
+            hub.finish("ask").await.unwrap();
+
+            let events = collect(&hub, "ask", 0).await;
+            assert_eq!(events.last().unwrap().name, "RUN_FINISHED");
+            assert!(matches!(
+                events.last().unwrap().to_event(),
+                Some(AgentEvent::RunFinished { .. })
+            ));
+            // `finish` leaves the paused state alone.
+            let task = task::get(&db, "ask").await.unwrap().unwrap();
+            assert_eq!(task.state, TaskState::InputRequired);
+            assert_eq!(task.result.as_deref(), Some("need approval"));
+        }
     }
 }

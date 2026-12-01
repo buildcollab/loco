@@ -580,17 +580,19 @@ impl ProviderConfig {
 /// Run-hub backend: where per-run events are buffered and cancellation is
 /// coordinated.
 ///
-/// In-memory is single-process; the DB-backed variants support
-/// multi-node deploys (replay from a table, live fan-out via `cable`).
+/// In-memory is single-process; the DB-backed variants support multi-node
+/// deploys. Both currently select the same backend
+/// ([`DbRunHub`](crate::agui::hub::DbRunHub)): events are logged to a table and
+/// subscribers tail it by polling.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HubConfig {
     /// Process-local buffer + broadcast. Single node only.
     #[default]
     InMem,
-    /// Persist events to the DB and fan out over Redis `cable`. Multi-node.
+    /// Persist events to the DB; subscribers poll the log. Multi-node.
     Redis,
-    /// Persist events to the DB and fan out over Postgres `cable`. Multi-node.
+    /// Persist events to the DB; subscribers poll the log. Multi-node.
     Postgres,
 }
 
