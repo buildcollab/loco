@@ -64,9 +64,9 @@
 //!   concurrent task in a context is answered with a task in `rejected`.
 //! - A task that is working takes no further messages; one waiting on input
 //!   takes the answer.
-//! - Push notifications are sent by the node that received the task's message,
-//!   while it follows the run. If that node stops, the task still completes
-//!   and is readable, but its remaining notifications are not sent.
+//! - Push notifications report a task starting and settling, not each chunk of
+//!   its answer; they are sent by the node executing the run (see [`push`]).
+//!   Each webhook is tried once per notification.
 //! - `auth-required` is never used: agents authenticate with the request.
 //! - Raw (inline bytes) parts are accepted only as text or JSON; send files
 //!   and images by URL.
@@ -80,7 +80,7 @@ use std::sync::Arc;
 use a2a_server::agent_card::agent_card_router;
 use a2a_server::jsonrpc::jsonrpc_router;
 use a2a_server::rest::rest_router;
-use a2a_server::{DefaultRequestHandler, HttpPushSender, StaticAgentCard};
+use a2a_server::{DefaultRequestHandler, StaticAgentCard};
 
 use crate::agui::agent::AgentRegistry;
 use crate::agui::scope::{NoScope, ScopeResolver};
@@ -199,16 +199,18 @@ pub fn handler(
         .map(|a| agent_card(a.as_ref(), &opts.agent_url(agent), opts));
     let mut inner =
         DefaultRequestHandler::new(A2aExecutor::new(ctx, registry.clone()), store.clone());
-    if opts.push_notifications {
-        inner = inner.with_push_notifications(
-            DbPushConfigStore::new(ctx.db.clone()),
-            HttpPushSender::new(None),
-        );
+    // The handler manages push configurations but is given nothing to deliver
+    // to: delivery belongs to the run's lifecycle (see `push`).
+    let push = opts
+        .push_notifications
+        .then(|| DbPushConfigStore::new(ctx.db.clone()));
+    if let Some(push) = &push {
+        inner = inner.with_push_config_store(push::ManagedOnly(push.clone()));
     }
     if let Some(card) = card {
         inner = inner.with_capabilities(card.capabilities);
     }
-    A2aHandler::new(inner, store, ctx.clone())
+    A2aHandler::new(inner, store, ctx.clone(), push)
 }
 
 /// An axum router serving every agent in `registry` over A2A. Merge it into

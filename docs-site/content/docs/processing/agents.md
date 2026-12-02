@@ -346,11 +346,20 @@ An ambiguous reply to an approval gate denies.
 
 **Limits.** A context runs one task at a time — a message that would start a
 second concurrent one gets a task in `rejected`. A working task takes no more
-messages. Push notifications are sent by the node that received the task's
-message while it follows the run; if that node stops, the task still completes
-and stays readable but its remaining notifications are not sent. Inline-bytes
+messages. Inline-bytes
 parts are accepted only as text or JSON (send files and images by URL).
 `auth-required` is never used.
+
+**Push notifications.** A client can register webhooks for a task (in the send
+request's `configuration.taskPushNotificationConfig`, or with the
+`pushNotificationConfigs` operations). They are called by the node that
+*executes* the run — not the one that took the request — so they fire for
+worker-executed runs and keep firing if the web node goes away. A webhook hears
+the task start (a status update) and settle (the task itself, with its answer
+and artifacts); the answer is not pushed chunk by chunk. Each webhook is tried
+once per notification, with a 10-second timeout, and failures are logged.
+Webhook URLs that resolve into private or loopback networks are refused. A
+task's webhooks are deleted when it reaches a terminal state.
 
 ### Calling a remote agent
 

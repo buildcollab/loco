@@ -295,6 +295,7 @@ impl A2aExecutor {
         task::reject(&self.ctx.db, &ec.task_id, reason)
             .await
             .map_err(internal)?;
+        super::push::notify(&self.ctx.db, &ec.task_id, super::push::Moment::Settled).await;
         let message = error_message(&ec.task_id, &ec.context_id, &ec.task_id, reason);
         let _ = tx
             .send(Ok(status(ec, A2aState::Rejected, Some(message))))

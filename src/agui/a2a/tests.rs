@@ -779,3 +779,168 @@ async fn a_remote_agent_is_usable_as_a_subagent() {
         .unwrap_err();
     assert!(err.to_string().contains("InputRequired"), "{err}");
 }
+
+/// A local webhook: records every notification it is sent.
+struct Webhook {
+    url: String,
+    received: Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>>,
+}
+
+impl Webhook {
+    async fn start() -> Self {
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let sink = received.clone();
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let sink = sink.clone();
+                    async move {
+                        sink.lock().unwrap().push((headers, body));
+                        StatusCode::OK
+                    }
+                },
+            ),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { url, received }
+    }
+
+    /// Wait until a notification satisfying `want` has arrived, and return it.
+    async fn wait_for(&self, want: impl Fn(&Value) -> bool) -> (axum::http::HeaderMap, Value) {
+        for _ in 0..200 {
+            if let Some(hit) = self
+                .received
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, body)| want(body))
+                .cloned()
+            {
+                return hit;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "no matching notification; got {:?}",
+            self.received.lock().unwrap()
+        );
+    }
+}
+
+fn pushed_task_in(state: &'static str) -> impl Fn(&Value) -> bool {
+    move |body| body["task"]["status"]["state"] == state
+}
+
+#[tokio::test]
+async fn webhooks_hear_a_task_start_and_finish() {
+    let app = App::open().await;
+    let hook = Webhook::start().await;
+    let (status, body) = app
+        .call(
+            "POST",
+            "/message:send",
+            Some(json!({
+                "message": { "messageId": "m1", "role": "ROLE_USER", "parts": [{ "text": "hello" }] },
+                "configuration": { "taskPushNotificationConfig": {
+                    "url": hook.url,
+                    "token": "t0k",
+                    "authentication": { "scheme": "Bearer", "credentials": "s3cret" },
+                }},
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["task"]["id"].as_str().unwrap();
+
+    // The finished task itself is delivered, with what it produced...
+    let (headers, done) = hook.wait_for(pushed_task_in("TASK_STATE_COMPLETED")).await;
+    assert_eq!(done["task"]["id"], id);
+    assert!(response_text(&done["task"]).starts_with("Hello from"));
+    // ...authenticated the way the client asked.
+    assert_eq!(headers["a2a-notification-token"], "t0k");
+    assert_eq!(headers["authorization"], "Bearer s3cret");
+    // The start was announced too.
+    hook.wait_for(|b| b["statusUpdate"]["taskId"] == id).await;
+
+    // A finished task's webhooks (and their credentials) are not kept.
+    let (_, listed) = app
+        .call("GET", &format!("/tasks/{id}/pushNotificationConfigs"), None)
+        .await;
+    assert!(
+        listed["configs"].as_array().is_none_or(Vec::is_empty),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn webhooks_hear_a_task_pause_and_its_cancellation() {
+    let app = App::open().await;
+    let hook = Webhook::start().await;
+    let (_, body) = app
+        .call(
+            "POST",
+            "/message:send",
+            Some(json!({
+                "message": { "messageId": "m1", "role": "ROLE_USER", "parts": [{ "text": "create a note" }] },
+                "configuration": { "taskPushNotificationConfig": { "url": hook.url } },
+            })),
+        )
+        .await;
+    let id = body["task"]["id"].as_str().unwrap();
+    let (_, paused) = hook
+        .wait_for(pushed_task_in("TASK_STATE_INPUT_REQUIRED"))
+        .await;
+    assert_eq!(paused["task"]["id"], id);
+    // Still waiting on input: the webhook stays registered.
+    let (_, listed) = app
+        .call("GET", &format!("/tasks/{id}/pushNotificationConfigs"), None)
+        .await;
+    assert_eq!(listed["configs"].as_array().unwrap().len(), 1);
+
+    // Nothing is running, so the cancel itself must tell the webhook.
+    app.call("POST", &format!("/tasks/{id}:cancel"), Some(json!({})))
+        .await;
+    hook.wait_for(pushed_task_in("TASK_STATE_CANCELED")).await;
+}
+
+#[tokio::test]
+async fn webhooks_fire_from_the_run_not_from_the_request() {
+    use a2a_server::PushConfigStore;
+
+    // No A2A request is in flight here at all: the run is started headless (as
+    // a worker would pick it up), and a webhook registered for its task is
+    // still told when it finishes.
+    let (ctx, registry) = agent_app().await;
+    let conv = conversation(&ctx, "echo").await;
+    let hook = Webhook::start().await;
+    super::DbPushConfigStore::new(ctx.db.clone())
+        .save(a2a::TaskPushNotificationConfig {
+            url: hook.url.clone(),
+            id: None,
+            task_id: "headless".to_string(),
+            token: None,
+            authentication: None,
+            tenant: None,
+        })
+        .await
+        .unwrap();
+    let args = crate::agui::worker::RunArgs {
+        conversation_pid: conv.pid.to_string(),
+        run_id: "headless".to_string(),
+        input: crate::agui::protocol::RunAgentInput {
+            run_id: None,
+            message: Some("hello".to_string()),
+            resume: Vec::new(),
+        },
+        principal: Principal::default(),
+    };
+    crate::agui::worker::dispatch_run(&ctx, &registry, conv.id, args)
+        .await
+        .unwrap();
+    let (_, done) = hook.wait_for(pushed_task_in("TASK_STATE_COMPLETED")).await;
+    assert_eq!(done["task"]["id"], "headless");
+    assert_eq!(done["task"]["contextId"], conv.pid.to_string());
+}

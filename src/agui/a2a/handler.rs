@@ -11,6 +11,11 @@
 //!   [run hub](crate::agui::hub), which every node shares.
 //! - **Push configurations are confined to the caller's tasks.** The default
 //!   checks nothing about who owns the task a configuration names.
+//!
+//! Push *delivery* is not the handler's either: it is done by the run's own
+//! lifecycle, on the node executing it (see [`push`](super::push)). The handler
+//! is given a configuration store that reports nothing to deliver to, and
+//! `ListTaskPushNotificationConfigs` is answered here from the real one.
 
 use std::collections::HashMap;
 
@@ -21,12 +26,13 @@ use a2a::{
     ListTasksRequest, ListTasksResponse, SendMessageRequest, SendMessageResponse, StreamResponse,
     SubscribeToTaskRequest, Task, TaskPushNotificationConfig, TaskState as A2aState,
 };
-use a2a_server::{DefaultRequestHandler, RequestHandler, TaskStore};
+use a2a_server::{DefaultRequestHandler, PushConfigStore, RequestHandler, TaskStore};
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
 use serde_json::Value;
 
+use super::push::DbPushConfigStore;
 use super::store::{internal, A2aTaskStore};
 use super::translate::Translator;
 use super::view::{RESPONSE_ARTIFACT, RUN_ID_KEY};
@@ -40,6 +46,8 @@ pub struct A2aHandler {
     inner: DefaultRequestHandler,
     store: A2aTaskStore,
     ctx: AppContext,
+    /// The push configurations, when the agent offers push notifications.
+    push: Option<DbPushConfigStore>,
 }
 
 impl A2aHandler {
@@ -47,8 +55,14 @@ impl A2aHandler {
         inner: DefaultRequestHandler,
         store: A2aTaskStore,
         ctx: AppContext,
+        push: Option<DbPushConfigStore>,
     ) -> Self {
-        Self { inner, store, ctx }
+        Self {
+            inner,
+            store,
+            ctx,
+            push,
+        }
     }
 
     /// `TaskNotFound` unless the caller may see `task_id` — the same answer
@@ -193,7 +207,27 @@ impl RequestHandler for A2aHandler {
         req: ListTaskPushNotificationConfigsRequest,
     ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
         self.require_visible(&req.task_id).await?;
-        self.inner.list_push_configs(params, req).await
+        // Without push the inner handler answers (with the not-supported
+        // error); with it, the real store does — the inner one is given a
+        // store that lists nothing, so that it delivers nothing.
+        let Some(push) = &self.push else {
+            return self.inner.list_push_configs(params, req).await;
+        };
+        let mut configs = push.list(&req.task_id).await?;
+        configs.sort_by(|left, right| left.id.cmp(&right.id));
+        let page_size = a2a_server::pagination::resolve_page_size(req.page_size);
+        let start = match req.page_token.as_deref().filter(|t| !t.is_empty()) {
+            Some(token) => token
+                .parse::<usize>()
+                .map_err(|_| A2AError::invalid_params("invalid page token"))?,
+            None => 0,
+        }
+        .min(configs.len());
+        let end = (start + page_size).min(configs.len());
+        Ok(ListTaskPushNotificationConfigsResponse {
+            configs: configs[start..end].to_vec(),
+            next_page_token: (end < configs.len()).then(|| end.to_string()),
+        })
     }
 
     async fn delete_push_config(

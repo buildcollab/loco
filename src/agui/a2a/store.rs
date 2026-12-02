@@ -281,6 +281,12 @@ impl TaskStore for A2aTaskStore {
         // Wake the run on this node (the in-memory hub's token); on other
         // nodes the run's owner sees the request on the task record.
         let _ = run_hub(&self.ctx).cancel(&head.run_id).await;
+        // A task that was waiting on input has no run to stop: it is canceled
+        // already, and nothing else will tell its webhooks. (A running task's
+        // executor does, when the run winds down.)
+        if head.status == "input_required" {
+            super::push::notify(&self.ctx.db, &head.run_id, super::push::Moment::Settled).await;
+        }
         self.get(task_id)
             .await?
             .ok_or_else(|| A2AError::task_not_found(task_id))

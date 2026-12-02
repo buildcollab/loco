@@ -150,9 +150,21 @@ pub async fn execute(
                 .await;
             let _ = hub.finish(&args.run_id).await;
             let _ = service::release_active_run(&ctx.db, &args.run_id).await;
+            #[cfg(feature = "a2a")]
+            super::a2a::push::notify(&ctx.db, &args.run_id, super::a2a::push::Moment::Settled)
+                .await;
             return Ok(());
         }
     }
+    // This node now owns the run. Tell the task's webhooks it has started; on
+    // its own task, so a slow webhook does not hold the run up.
+    #[cfg(feature = "a2a")]
+    tokio::spawn({
+        let (db, run_id) = (ctx.db.clone(), args.run_id.clone());
+        async move {
+            super::a2a::push::notify(&db, &run_id, super::a2a::push::Moment::Started).await;
+        }
+    });
     let beat = AbortOnDrop(tokio::spawn({
         let (db, run_id) = (ctx.db.clone(), args.run_id.clone());
         async move {
@@ -187,6 +199,11 @@ pub async fn execute(
     // Only if the conversation still points at this run — a run that was
     // superseded must not clear its successor's slot.
     let _ = service::release_active_run(&ctx.db, &args.run_id).await;
+    // The run has settled and its record says so. Tell the task's webhooks —
+    // from here, the node that ran it, so this does not depend on the node
+    // that took the request still being there.
+    #[cfg(feature = "a2a")]
+    super::a2a::push::notify(&ctx.db, &args.run_id, super::a2a::push::Moment::Settled).await;
     result
 }
 
@@ -416,24 +433,39 @@ pub async fn dispatch_run(
     )
     .await?;
     // Take the conversation, atomically: of two requests racing past the check
-    // above, one gets the slot.
-    if !service::acquire_active_run(&ctx.db, conversation_id, holder.as_deref(), &args.run_id)
-        .await?
-    {
-        // Unless the winner is this same run id (the same request sent twice),
-        // the task just opened will never run.
-        let winner = conversations::Entity::find_by_id(conversation_id)
+    // above, one gets the slot. The slot can also change under us for a benign
+    // reason — the run that held it settled and released it just now (a user
+    // answering an approval the moment it appears) — so on a miss, look at who
+    // holds it now and try again against that.
+    let mut expected = holder;
+    let mut acquired = false;
+    for _ in 0..3 {
+        if service::acquire_active_run(&ctx.db, conversation_id, expected.as_deref(), &args.run_id)
+            .await?
+        {
+            acquired = true;
+            break;
+        }
+        let current = conversations::Entity::find_by_id(conversation_id)
             .one(&ctx.db)
             .await?
             .and_then(|c| c.active_run_id);
-        if winner.as_deref() != Some(args.run_id.as_str()) {
-            task::reject(
-                &ctx.db,
-                &args.run_id,
-                "conversation already has a run in progress",
-            )
-            .await?;
+        match &current {
+            // The same request sent twice: the other copy won, and the task is
+            // its to run.
+            Some(run) if *run == args.run_id => return Err(run_in_progress()),
+            Some(run) if !task::expire_if_stale(&ctx.db, run).await? => break,
+            _ => expected = current,
         }
+    }
+    if !acquired {
+        // The task just opened will never run.
+        task::reject(
+            &ctx.db,
+            &args.run_id,
+            "conversation already has a run in progress",
+        )
+        .await?;
         return Err(run_in_progress());
     }
     let started = start_claimed(ctx, registry, &args).await;
