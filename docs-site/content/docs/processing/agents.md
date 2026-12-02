@@ -190,11 +190,45 @@ Two properties fall out of this:
 | `in_mem`   | `InMemoryRunHub`   | Single process — a per-run buffer + broadcast. The default. |
 | `redis`    | `DbRunHub`         | Multi-node — events persist to `agent_events`, cancellation rides on `agent_runs`. |
 | `postgres` | `DbRunHub`         | Multi-node — same, over Postgres.                           |
+| `cable`    | `DbRunHub` + cable | Multi-node — same log, with live delivery over the app's cable instead of polling. |
 
 With a DB-backed hub any node can serve a reconnect, because the event log lives
-in the database rather than one process's memory. Both DB-backed kinds tail the
-log by polling it. Sequence numbers continue from the log, so a run picked up
-again (a retried worker job, another node) appends rather than restarting at 1.
+in the database rather than one process's memory. Sequence numbers continue from
+the log, so a run picked up again (a retried worker job, another node) appends
+rather than restarting at 1.
+
+### Live delivery: cable or polling
+
+The log is what a subscription *replays* from. How a subscriber learns of *new*
+events depends on the hub kind:
+
+- **`postgres` / `redis`**: subscribers poll the log every 250 ms and the node
+  running a run checks for a cancel every second. Needs nothing else.
+- **`cable`**: the hub also announces each event, cancel and finish on the
+  app's [cable](@/docs/processing/cable.md) (topic `agui:run:{run_id}`).
+  Subscribers wait for the announcement — which carries the event, so an
+  up-to-date subscriber does not read the log at all — and the node running a
+  run hears a cancel at once.
+
+```yaml
+agui:
+  hub:
+    kind: cable
+cable:
+  kind: Redis
+  uri: "{{ get_env(name='REDIS_URL') }}"
+```
+
+Delivery over the cable is as prompt as the cable itself: immediate on `Redis`,
+but one `polling_interval_ms` on the `Postgres` / `Sqlite` cables, which are
+themselves polled tables. Keep that interval low (it defaults to 100 ms) before
+choosing `kind: cable` — with a cable polled every 2 s, events would arrive 2 s
+late. That is why this is a separate kind and not what `postgres` does.
+
+The cable only has to be fast, not reliable. A subscriber that misses an
+announcement, or gets one out of order, goes back to the log, and re-reads it
+every two seconds regardless. With the `Postgres` cable each event costs one
+extra insert (the announcement row); with `Redis`, one `PUBLISH`.
 
 ## Tasks: the state of a run
 

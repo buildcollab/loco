@@ -264,12 +264,19 @@ pub(crate) async fn build(
             .unwrap_or(head.created_at)
             .with_timezone(&chrono::Utc);
 
-        // The answer so far: the text of every run of the task, in order.
+        // The answer so far: the text of every run of the task, in order. The
+        // current run's text is taken from `head` — the same row its state was
+        // read from — not from the later read of the task's runs: a run records
+        // its text in the update that settles it, so a task shown as still
+        // working never already contains that run's answer. (Callers that
+        // stream the run's events after this snapshot rely on that.)
         let text = runs
             .get(&task_id)
             .into_iter()
             .flatten()
+            .filter(|r| r.id != head.id)
             .filter_map(|r| r.result.as_deref())
+            .chain(head.result.as_deref())
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");

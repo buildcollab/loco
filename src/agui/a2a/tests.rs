@@ -326,24 +326,31 @@ async fn a_streamed_message_opens_with_the_task_and_ends_when_it_does() {
         events[0].get("task").is_some(),
         "first event is the task: {body}"
     );
-    let text: String = events
-        .iter()
-        .filter_map(|e| e["artifactUpdate"]["artifact"]["parts"][0]["text"].as_str())
-        .collect();
-    assert!(text.starts_with("Hello from"), "{body}");
-    let chunks: Vec<&Value> = events
-        .iter()
-        .filter(|e| e.get("artifactUpdate").is_some())
-        .collect();
-    assert_eq!(chunks.last().unwrap()["artifactUpdate"]["lastChunk"], true);
     let last = events.last().unwrap();
-    assert_eq!(
-        last["statusUpdate"]["status"]["state"],
-        "TASK_STATE_COMPLETED"
-    );
+    let id = events[0]["task"]["id"].as_str().unwrap();
+    // A run that settles before the stream opens is delivered whole, as the
+    // task; otherwise its answer follows in chunks and a final status.
+    let text = if events.len() == 1 {
+        assert_eq!(state(&last["task"]), "TASK_STATE_COMPLETED", "{body}");
+        response_text(&last["task"])
+    } else {
+        let chunks: Vec<&Value> = events
+            .iter()
+            .filter(|e| e.get("artifactUpdate").is_some())
+            .collect();
+        assert_eq!(chunks.last().unwrap()["artifactUpdate"]["lastChunk"], true);
+        assert_eq!(
+            last["statusUpdate"]["status"]["state"], "TASK_STATE_COMPLETED",
+            "{body}"
+        );
+        chunks
+            .iter()
+            .filter_map(|e| e["artifactUpdate"]["artifact"]["parts"][0]["text"].as_str())
+            .collect()
+    };
+    assert!(text.starts_with("Hello from"), "{body}");
 
     // What was streamed is what the task now holds.
-    let id = events[0]["task"]["id"].as_str().unwrap();
     let (_, got) = app.call("GET", &format!("/tasks/{id}"), None).await;
     assert_eq!(response_text(&got), text);
 }

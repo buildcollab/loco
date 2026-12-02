@@ -377,6 +377,7 @@ mod db {
     use crate::agui::protocol::AgentEvent;
     use crate::agui::task::{self, TaskState};
     use crate::app::AppContext;
+    use crate::cable::{Cable, Subscription};
     use crate::config::HubConfig;
     use crate::Result;
 
@@ -401,17 +402,32 @@ mod db {
             match kind {
                 HubConfig::InMem => super::in_memory(),
                 HubConfig::Redis | HubConfig::Postgres => Arc::new(DbRunHub::new(ctx.db.clone())),
+                HubConfig::Cable => {
+                    if ctx.cable.is_none() {
+                        tracing::warn!(
+                            target: "loco_rs::agui",
+                            "agui.hub.kind=cable but no `cable:` is configured; polling"
+                        );
+                    }
+                    Arc::new(DbRunHub::new(ctx.db.clone()).with_cable(ctx.cable.clone()))
+                }
             }
         })
         .clone()
     }
 
     /// A multi-node [`RunHub`]: events persist to `agent_events` (replayed on
-    /// resume), and cancellation rides on `agent_runs.cancel_requested` — polled
-    /// by the node that owns the run, which flips its local token. Live tailing
-    /// is by polling the shared tables, so any node can serve a reconnect (and a
-    /// [worker](crate::agui::worker) on one node can drive a run that a web node
-    /// streams).
+    /// resume), and cancellation rides on `agent_runs.cancel_requested`, which
+    /// the node that owns the run watches to flip its local token. Any node can
+    /// therefore serve a reconnect, and a [worker](crate::agui::worker) on one
+    /// node can drive a run that a web node streams.
+    ///
+    /// **Live delivery.** With a [cable](crate::cable) (`agui.hub.kind: cable`; see
+    /// [`with_cable`](DbRunHub::with_cable)) each event, cancel and
+    /// finish is announced on it, and subscribers and owners wait for those
+    /// announcements. Without one they poll the tables. The log is the source
+    /// of truth in both cases — the cable is a wake-up, with the event attached
+    /// so an up-to-date subscriber need not read the log at all.
     ///
     /// The `agent_runs` row is the run's [task record](crate::agui::task). Its
     /// state is written by whoever drives the run (the
@@ -425,6 +441,8 @@ mod db {
         /// picked up again (a retried job, another node) continues the log
         /// instead of restarting at 1.
         seqs: tokio::sync::Mutex<HashMap<String, i64>>,
+        /// Wakes subscribers and carries cancels between nodes, when set.
+        cable: Option<Cable>,
     }
 
     /// The highest sequence number logged for `run_id` (0 when none).
@@ -452,15 +470,80 @@ mod db {
         row.is_none_or(|r| TaskState::from_stored(&r.status).is_settled())
     }
 
+    /// What nodes tell each other about a run over the [cable](crate::cable).
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    #[serde(tag = "k", rename_all = "snake_case")]
+    enum Signal {
+        /// An event was logged. Carries the event, so a subscriber that is up
+        /// to date can forward it without reading the log.
+        Event { seq: u64, name: String, data: Value },
+        /// The run's stream is finished.
+        Ended,
+        /// A cancel was requested.
+        Cancel,
+    }
+
+    fn topic(run_id: &str) -> String {
+        format!("agui:run:{run_id}")
+    }
+
+    /// How often a subscriber re-reads the log when nothing wakes it: the whole
+    /// mechanism without a cable, a safety net for a missed signal with one.
+    const POLL: Duration = Duration::from_millis(250);
+    const POLL_WITH_CABLE: Duration = Duration::from_secs(2);
+    /// Likewise for the owning node's check for a cancel request.
+    const CANCEL_POLL: Duration = Duration::from_secs(1);
+    const CANCEL_POLL_WITH_CABLE: Duration = Duration::from_secs(5);
+
     impl DbRunHub {
-        /// Build a DB-backed hub over `db`.
+        /// Build a DB-backed hub over `db`. Subscribers follow a run by polling
+        /// its event log; add [`with_cable`](Self::with_cable) to have them
+        /// woken instead.
         #[must_use]
         pub fn new(db: DatabaseConnection) -> Self {
             Self {
                 db,
                 seqs: tokio::sync::Mutex::new(HashMap::new()),
+                cable: None,
             }
         }
+
+        /// Announce each event, cancel and finish over `cable`, and have
+        /// subscribers wait on those announcements rather than poll.
+        ///
+        /// The event log stays the source of truth: a subscription replays from
+        /// it, and falls back to it whenever an announcement is missed or out
+        /// of order, so the cable only has to be fast, not reliable.
+        #[must_use]
+        pub fn with_cable(mut self, cable: Option<Cable>) -> Self {
+            self.cable = cable;
+            self
+        }
+
+        /// Tell the other nodes; a failure is logged, never raised — the log
+        /// and the polling fallback cover a signal that does not arrive.
+        async fn signal(&self, run_id: &str, signal: &Signal) {
+            if let Some(cable) = &self.cable {
+                if let Err(err) = cable.publish_json(&topic(run_id), signal).await {
+                    tracing::warn!(target: "loco_rs::agui", error = %err, run_id, "run hub signal failed");
+                }
+            }
+        }
+
+        async fn listen(&self, run_id: &str) -> Option<Subscription> {
+            let cable = self.cable.as_ref()?;
+            match cable.subscribe(&topic(run_id)).await {
+                Ok(sub) => Some(sub),
+                Err(err) => {
+                    tracing::warn!(target: "loco_rs::agui", error = %err, run_id, "run hub cable subscribe failed; polling");
+                    None
+                }
+            }
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Signal> {
+        serde_json::from_slice(bytes).ok()
     }
 
     #[async_trait]
@@ -487,23 +570,41 @@ mod db {
             // next publish re-seeds from the log.
             self.seqs.lock().await.remove(run_id);
 
-            // Poll for a cross-node cancel request; flip the local token when seen.
+            // Watch for a cancel requested on another node and flip the local
+            // token: told over the cable when there is one, and by checking the
+            // task record either way.
             let cancel = CancellationToken::new();
-            let poll_token = cancel.clone();
+            let token = cancel.clone();
             let db = self.db.clone();
             let rid = run_id.to_string();
+            let mut signals = self.listen(run_id).await;
             tokio::spawn(async move {
                 loop {
-                    if poll_token.is_cancelled() {
+                    if token.is_cancelled() {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    match &mut signals {
+                        None => tokio::time::sleep(CANCEL_POLL).await,
+                        Some(sub) => {
+                            match tokio::time::timeout(CANCEL_POLL_WITH_CABLE, sub.recv()).await {
+                                // An event is no reason to look at the record.
+                                Ok(Some(bytes))
+                                    if matches!(decode(&bytes), Some(Signal::Event { .. })) =>
+                                {
+                                    continue
+                                }
+                                // The cable went away: keep watching by polling.
+                                Ok(None) => signals = None,
+                                _ => {}
+                            }
+                        }
+                    }
                     let row = find_run(&db, &rid).await;
                     if row.as_ref().is_some_and(|r| r.cancel_requested) {
-                        poll_token.cancel();
+                        token.cancel();
                         break;
                     }
-                    // The run settled (possibly on another node). Stop polling
+                    // The run settled (possibly on another node). Stop watching
                     // so a node that only registered the run — e.g. a web node
                     // in worker mode — doesn't leak this task.
                     if row.is_some() && stream_ended(row.as_ref()) {
@@ -529,16 +630,26 @@ mod db {
                 last + 1
             };
             let he = HubEvent::from_event(seq as u64, ev);
+            // Log first: a subscriber told of an event must be able to find it.
             agent_events::ActiveModel {
                 pid: Set(Uuid::new_v4()),
                 run_id: Set(run_id.to_string()),
                 seq: Set(seq),
-                name: Set(he.name),
-                payload: Set(Some(he.data)),
+                name: Set(he.name.clone()),
+                payload: Set(Some(he.data.clone())),
                 ..Default::default()
             }
             .insert(&self.db)
             .await?;
+            self.signal(
+                run_id,
+                &Signal::Event {
+                    seq: he.seq,
+                    name: he.name,
+                    data: he.data,
+                },
+            )
+            .await;
             Ok(())
         }
 
@@ -546,11 +657,15 @@ mod db {
             let (tx, rx) = tokio::sync::mpsc::channel::<HubEvent>(256);
             let db = self.db.clone();
             let rid = run_id.to_string();
+            // Listen before reading the log, so nothing published in between is
+            // missed: it is either in the read or in the subscription.
+            let mut signals = self.listen(run_id).await;
             tokio::spawn(async move {
                 let mut last = i64::try_from(since).unwrap_or(0);
                 loop {
-                    // Read the run's state *before* the events: if it has
-                    // already settled, every event it produced is in this read.
+                    // Catch up from the log. Read the run's state *before* the
+                    // events: if it has already settled, every event it produced
+                    // is in this read.
                     let ended = stream_ended(find_run(&db, &rid).await.as_ref());
                     let events = agent_events::Entity::find()
                         .filter(agent_events::Column::RunId.eq(&rid))
@@ -574,14 +689,55 @@ mod db {
                     if ended || tx.is_closed() {
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+
+                    // Wait for news. Without a cable, that is just the next poll.
+                    let Some(sub) = &mut signals else {
+                        tokio::time::sleep(POLL).await;
+                        continue;
+                    };
+                    // With one: forward events as they are announced, for as
+                    // long as they arrive in order, and go back to the log for
+                    // anything else — a gap, the end, a quiet spell.
+                    loop {
+                        let news = tokio::select! {
+                            news = sub.recv() => news,
+                            () = tokio::time::sleep(POLL_WITH_CABLE) => break,
+                            () = tx.closed() => return,
+                        };
+                        let Some(bytes) = news else {
+                            // The cable went away: poll from here on.
+                            signals = None;
+                            break;
+                        };
+                        match decode(&bytes) {
+                            Some(Signal::Event { seq, name, data }) => {
+                                let seq_i = i64::try_from(seq).unwrap_or(i64::MAX);
+                                if seq_i <= last {
+                                    continue; // already delivered from the log
+                                }
+                                if seq_i != last + 1 {
+                                    break; // missed one: read the log
+                                }
+                                last = seq_i;
+                                if tx.send(HubEvent { seq, name, data }).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Some(Signal::Cancel) => {}
+                            Some(Signal::Ended) | None => break,
+                        }
+                    }
                 }
             });
             Ok(channel_stream(rx))
         }
 
         async fn cancel(&self, run_id: &str) -> Result<bool> {
-            task::request_cancel(&self.db, run_id).await
+            let requested = task::request_cancel(&self.db, run_id).await?;
+            if requested {
+                self.signal(run_id, &Signal::Cancel).await;
+            }
+            Ok(requested)
         }
 
         async fn finish(&self, run_id: &str) -> Result<()> {
@@ -614,6 +770,9 @@ mod db {
                     .exec(&self.db)
                     .await?;
             }
+            // After the record says so: a subscriber told the run has ended
+            // checks the record.
+            self.signal(run_id, &Signal::Ended).await;
             Ok(())
         }
     }
@@ -735,6 +894,135 @@ mod tests {
                 .map(|e| e.seq)
                 .collect();
             assert_eq!(seqs, [1, 2, 3, 4]);
+        }
+
+        /// The cable shared by a test's "nodes": in-memory, or — when the suite
+        /// runs on Postgres — loco's Postgres cable on that database.
+        async fn cable() -> crate::cable::Cable {
+            #[cfg(feature = "cable_pg")]
+            if let Ok(uri) = std::env::var("AGUI_TEST_DATABASE_URL") {
+                let cfg = crate::config::PostgresCableConfig {
+                    uri,
+                    polling_interval_ms: 100,
+                    retention_minutes: 60,
+                    dangerously_flush: false,
+                };
+                return crate::cable::Cable::from_arc(
+                    crate::cable::pg::create_provider(&cfg)
+                        .await
+                        .expect("postgres cable"),
+                );
+            }
+            crate::cable::Cable::new(crate::cable::inmem::InMemPubSub::default())
+        }
+
+        /// The next event of `stream`, which must come well inside the
+        /// with-cable fallback poll — i.e. it was delivered by the cable.
+        async fn promptly(stream: &mut crate::agui::hub::HubEventStream) -> HubEvent {
+            tokio::time::timeout(Duration::from_millis(1000), stream.next())
+                .await
+                .expect("event arrives over the cable, not on the fallback poll")
+                .expect("stream is open")
+        }
+
+        #[test]
+        fn cable_delivery_is_its_own_hub_kind() {
+            use crate::config::HubConfig;
+            let kind = |k: &str| {
+                serde_json::from_value::<HubConfig>(serde_json::json!({ "kind": k })).unwrap()
+            };
+            assert!(matches!(kind("cable"), HubConfig::Cable));
+            // The existing kinds keep their meaning (and keep polling).
+            assert!(matches!(kind("postgres"), HubConfig::Postgres));
+            assert!(matches!(kind("redis"), HubConfig::Redis));
+        }
+
+        #[tokio::test]
+        async fn with_a_cable_subscribers_are_told_not_polling() {
+            let db = db_with_run_tables().await;
+            let shared = cable().await;
+            // Two nodes: one producing the run, one serving a subscriber.
+            let producer = DbRunHub::new(db.clone()).with_cable(Some(shared.clone()));
+            let server = DbRunHub::new(db.clone()).with_cable(Some(shared));
+            producer.start("r").await.unwrap();
+            producer.publish("r", &text("before")).await.unwrap();
+
+            // What was logged before subscribing is replayed.
+            let mut stream = server.subscribe("r", 0).await.unwrap();
+            assert_eq!(promptly(&mut stream).await.seq, 1);
+            // Give the subscriber time to finish catching up and start waiting,
+            // so what follows can only reach it as an announcement.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            producer.publish("r", &text("live one")).await.unwrap();
+            producer.publish("r", &text("live two")).await.unwrap();
+            let one = promptly(&mut stream).await;
+            let two = promptly(&mut stream).await;
+            assert_eq!((one.seq, two.seq), (2, 3));
+            assert_eq!(two.data["delta"], "live two");
+
+            // The end is announced too.
+            producer.finish("r").await.unwrap();
+            let rest = tokio::time::timeout(Duration::from_millis(1000), stream.next())
+                .await
+                .expect("stream ends promptly");
+            assert!(rest.is_none());
+        }
+
+        #[tokio::test]
+        async fn a_missed_announcement_is_recovered_from_the_log() {
+            use sea_orm::{ActiveModelTrait, Set};
+
+            use crate::agui::entities::agent_events;
+
+            let db = db_with_run_tables().await;
+            let shared = cable().await;
+            let producer = DbRunHub::new(db.clone()).with_cable(Some(shared.clone()));
+            let server = DbRunHub::new(db.clone()).with_cable(Some(shared.clone()));
+            producer.start("r").await.unwrap();
+            producer.publish("r", &text("one")).await.unwrap();
+            let mut stream = server.subscribe("r", 0).await.unwrap();
+            assert_eq!(promptly(&mut stream).await.seq, 1);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // Event 2 reaches the log but its announcement is lost...
+            let he = HubEvent::from_event(2, &text("two"));
+            agent_events::ActiveModel {
+                pid: Set(uuid::Uuid::new_v4()),
+                run_id: Set("r".to_string()),
+                seq: Set(2),
+                name: Set(he.name),
+                payload: Set(Some(he.data)),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            // ...and a producer that restarted (so re-seeds its sequence from
+            // the log) announces event 3. The subscriber sees the gap and reads
+            // the log: both arrive, in order, exactly once.
+            let restarted = DbRunHub::new(db.clone()).with_cable(Some(shared));
+            restarted.publish("r", &text("three")).await.unwrap();
+            let two = promptly(&mut stream).await;
+            let three = promptly(&mut stream).await;
+            assert_eq!((two.seq, three.seq), (2, 3));
+            assert_eq!(two.data["delta"], "two");
+            assert_eq!(three.data["delta"], "three");
+        }
+
+        #[tokio::test]
+        async fn a_cancel_reaches_the_owning_node_over_the_cable() {
+            let db = db_with_run_tables().await;
+            let shared = cable().await;
+            let owner = DbRunHub::new(db.clone()).with_cable(Some(shared.clone()));
+            let web = DbRunHub::new(db).with_cable(Some(shared));
+            let handle = owner.start("r").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            assert!(web.cancel("r").await.unwrap());
+            // Well inside the owner's fallback check of the record.
+            tokio::time::timeout(Duration::from_millis(1000), handle.cancel.cancelled())
+                .await
+                .expect("the owner hears the cancel over the cable");
         }
 
         #[tokio::test]

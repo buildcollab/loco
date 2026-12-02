@@ -245,7 +245,10 @@ impl A2aExecutor {
             .iter()
             .flatten()
             .any(|a| a.artifact_id == RESPONSE_ARTIFACT);
-        if tx.send(Ok(StreamResponse::Task(task))).await.is_err() {
+        // A fast run may have settled already. The snapshot then says everything
+        // (its state, and the run's answer): there is nothing left to stream.
+        let settled = !matches!(task.status.state, A2aState::Submitted | A2aState::Working);
+        if tx.send(Ok(StreamResponse::Task(task))).await.is_err() || settled {
             return Ok(());
         }
 
