@@ -53,6 +53,11 @@
 //! - [`task`] — the task record: each run's durable state and outcome
 //!   ([`AgentTask`], [`TaskState`]), kept in step with its events.
 //!
+//! ## A2A (behind `a2a`)
+//!
+//! `a2a` serves the registered agents over the Agent2Agent protocol and wraps
+//! remote A2A agents as subagents, built on the a2a-rs crates.
+//!
 //! `cargo loco generate agent <name>` now scaffolds only the migration and the
 //! per-agent modules (prompt / tools / hooks) plus a one-line controller that
 //! mounts [`controller::routes`] and a one-line worker registration. The run
@@ -97,6 +102,8 @@ pub mod workflow;
 // DB-backed pieces (previously generated into every app): the framework-owned
 // entities, the `ConversationStore`, config-driven factories, the reusable HTTP
 // router, and the durable worker. Enabled together with the `with-db` feature.
+#[cfg(feature = "a2a")]
+pub mod a2a;
 #[cfg(feature = "with-db")]
 pub mod context_tool;
 #[cfg(feature = "with-db")]
@@ -118,7 +125,7 @@ pub mod worker;
 
 // Flat re-exports for ergonomic `use loco_rs::agui::{...}`.
 pub use agent::{
-    react_planner, Agent, AgentCtx, AgentHooks, AgentRegistry, NoopHooks, Principal, RunCtx,
+    react_planner, Agent, AgentCtx, AgentHooks, AgentRegistry, NoopHooks, Principal, RunCtx, Skill,
 };
 pub use artifact::builtin_artifact_tools;
 pub use context::{

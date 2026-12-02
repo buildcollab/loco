@@ -62,6 +62,9 @@ cable_sqlt = ["dep:sqlx"]
 cable_pgmq = ["dep:sqlx", "dep:pgmq"]
 # AG-UI streaming agent runtime (LLM agents over SSE). Off by default.
 agui = ["dep:reqwest", "tokio/sync", "tokio/rt", "tokio/macros", "tokio/time"]
+# A2A (Agent2Agent) protocol interface for `agui` agents, built on a2a-rs.
+# Off by default. Needs the DB-backed agent subsystem and JWT auth.
+a2a = ["agui", "with-db", "auth_jwt", "dep:a2a", "dep:a2a-server", "dep:a2a-client"]
 ## Testing feature flags
 integration_test = []
 # Embed assets into binary
@@ -187,6 +190,12 @@ pgmq = { version = "0.33", optional = true }
 
 scraper = { version = "0.27.0", features = ["deterministic"], optional = true }
 
+# a2a: protocol types, server bindings (JSON-RPC / REST / agent card / push
+# delivery) and client, from the a2a-rs project
+a2a = { package = "a2a-lf", version = "0.4.3", optional = true }
+a2a-server = { package = "a2a-server-lf", version = "0.6.0", optional = true }
+a2a-client = { package = "a2a-client-lf", version = "0.3.0", optional = true }
+
 # agui: HTTP client for the OpenAI-compatible LLM provider (SSE streaming)
 reqwest = { version = "0.13.4", default-features = false, features = [
     "rustls",
@@ -246,6 +255,9 @@ features = [
 features = ["testing"]
 
 [dev-dependencies]
+# Gives this crate's own tests a JWT crypto backend: `jsonwebtoken` 10 needs
+# exactly one selected, and the library leaves that choice to the application.
+jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
 loco-rs = { path = ".", features = ["testing"] }
 rstest = "0.26"
 insta = { version = "1.47", features = ["redactions", "yaml", "filters"] }

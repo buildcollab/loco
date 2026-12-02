@@ -61,6 +61,8 @@ impl MigrationTrait for Migration {
                 ("model", ColType::StringNull),
                 ("usage", ColType::JsonBinaryNull),
                 ("status", ColType::StringNull),
+                // The run that wrote the message.
+                ("run_id", ColType::StringNull),
             ],
             &[("conversations", "")],
         )
@@ -121,6 +123,8 @@ impl MigrationTrait for Migration {
                 ("tags", ColType::JsonBinaryNull),
                 ("metadata", ColType::JsonBinaryNull),
                 ("version", ColType::IntegerWithDefault(1)),
+                // The task whose run produced the artifact.
+                ("task_id", ColType::StringNull),
             ],
             &[("conversations", "")],
         )
@@ -170,8 +174,57 @@ impl MigrationTrait for Migration {
                 ("resumed_by", ColType::StringNull),
                 ("finished_at", ColType::TimestampWithTimeZoneNull),
                 ("heartbeat_at", ColType::TimestampWithTimeZoneNull),
+                // The task this run is a segment of (a task that pauses for
+                // input and is resumed spans several runs), and when `status`
+                // last changed.
+                ("task_id", ColType::StringNull),
+                ("status_at", ColType::TimestampWithTimeZoneNull),
             ],
             &[],
+        )
+        .await?;
+        m.create_index(
+            Index::create()
+                .name("idx_agent_runs_task")
+                .table(Alias::new("agent_runs"))
+                .col(Alias::new("task_id"))
+                .to_owned(),
+        )
+        .await?;
+        m.create_index(
+            Index::create()
+                .name("idx_agent_runs_status_at")
+                .table(Alias::new("agent_runs"))
+                .col(Alias::new("agent_id"))
+                .col(Alias::new("status_at"))
+                .to_owned(),
+        )
+        .await?;
+
+        // Push-notification (webhook) configurations registered for a task
+        // through the A2A interface (`loco_rs::agui::a2a`). `config` holds the
+        // webhook's credentials.
+        create_table(
+            m,
+            "agent_push_configs",
+            &[
+                ("id", ColType::PkAuto),
+                ("pid", ColType::UuidUniq),
+                ("task_id", ColType::String),
+                ("config_id", ColType::String),
+                ("config", ColType::JsonBinary),
+            ],
+            &[],
+        )
+        .await?;
+        m.create_index(
+            Index::create()
+                .name("idx_agent_push_configs_task_config")
+                .table(Alias::new("agent_push_configs"))
+                .col(Alias::new("task_id"))
+                .col(Alias::new("config_id"))
+                .unique()
+                .to_owned(),
         )
         .await?;
         m.create_index(
@@ -237,6 +290,7 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, m: &SchemaManager) -> Result<(), DbErr> {
+        drop_table(m, "agent_push_configs").await?;
         drop_table(m, "agent_events").await?;
         drop_table(m, "agent_runs").await?;
         drop_table(m, "memories").await?;

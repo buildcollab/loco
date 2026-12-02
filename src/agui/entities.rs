@@ -74,6 +74,9 @@ pub mod messages {
         #[sea_orm(column_type = "JsonBinary", nullable)]
         pub usage: Option<Json>,
         pub status: Option<String>,
+        /// The run that wrote this message (`NULL` for rows from before runs
+        /// were recorded on messages).
+        pub run_id: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -185,6 +188,11 @@ pub mod agent_runs {
         /// Last sign of life from the node executing the run; `NULL` until a
         /// node claims it.
         pub heartbeat_at: Option<DateTimeWithTimeZone>,
+        /// The task this run is a segment of: its own `run_id`, or — for a run
+        /// that answers an interrupt — the task of the run it continues.
+        pub task_id: Option<String>,
+        /// When `status` last changed.
+        pub status_at: Option<DateTimeWithTimeZone>,
         /// When the run was submitted.
         pub created_at: DateTimeWithTimeZone,
     }
@@ -276,6 +284,36 @@ pub mod artifacts {
         #[sea_orm(column_type = "JsonBinary", nullable)]
         pub metadata: Option<Json>,
         pub version: i32,
+        /// The task whose run produced this artifact, if any.
+        pub task_id: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod agent_push_configs {
+    //! Push-notification (webhook) configurations registered for a task
+    //! through the A2A interface.
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, serde::Serialize)]
+    #[sea_orm(table_name = "agent_push_configs")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        #[sea_orm(unique)]
+        pub pid: Uuid,
+        pub task_id: String,
+        /// The configuration's id, unique within its task.
+        pub config_id: String,
+        /// The A2A `TaskPushNotificationConfig`, as JSON. Holds the webhook
+        /// credentials: never serialize this row to a client.
+        #[sea_orm(column_type = "JsonBinary")]
+        #[serde(skip)]
+        pub config: Json,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

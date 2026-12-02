@@ -222,7 +222,12 @@ async fn drive(
         .get(&conversation.agent_id)
         .ok_or(Error::NotFound)?;
 
-    let store = DbStore::new(ctx.db.clone(), conversation.id);
+    let store = DbStore::new(ctx.db.clone(), conversation.id).with_run(args.run_id.clone());
+    // The task this run is a segment of (its own id unless it answers an
+    // interrupt), so what it produces is attributed to the task.
+    let task_id = task::get(&ctx.db, &args.run_id)
+        .await?
+        .map_or_else(|| args.run_id.clone(), |t| t.task_id);
     seed_turn(&store, &args.input).await?;
 
     // Rebuild all request-scoped dependencies here, on the *executing* node,
@@ -260,7 +265,7 @@ async fn drive(
     // (hub) event sink so tools can emit `CUSTOM` events, and the conversation's
     // artifact store.
     let artifacts: Arc<dyn ArtifactStore> =
-        Arc::new(DbArtifactStore::new(ctx.db.clone(), conversation.id));
+        Arc::new(DbArtifactStore::new(ctx.db.clone(), conversation.id).with_task(task_id));
     let memory: Arc<dyn MemoryStore> = Arc::new(DbMemoryStore::new(
         ctx.db.clone(),
         conversation.scope.clone(),
@@ -383,6 +388,20 @@ pub async fn dispatch_run(
         if !task::expire_if_stale(&ctx.db, current).await? {
             return Err(run_in_progress());
         }
+    }
+    // A run id names one run. Once that run has settled the id is spent: a
+    // settled task is never restarted.
+    if task::get(&ctx.db, &args.run_id)
+        .await?
+        .is_some_and(|t| t.state.is_settled())
+    {
+        return Err(Error::CustomError(
+            axum::http::StatusCode::CONFLICT,
+            crate::controller::ErrorDetail::new(
+                "run_already_settled",
+                "this run id has already been used by a run that settled",
+            ),
+        ));
     }
     task::submit(
         &ctx.db,
@@ -607,7 +626,7 @@ impl BackgroundWorker<RunArgs> for RunAgentJob {
 }
 
 #[cfg(all(test, feature = "agui", feature = "with-db"))]
-mod tests {
+pub(crate) mod tests {
     use sea_orm::{EntityTrait, PaginatorTrait};
     use sea_orm_migration::SchemaManager;
 
@@ -636,6 +655,7 @@ mod tests {
                 ("model", ColType::StringNull),
                 ("usage", ColType::JsonBinaryNull),
                 ("status", ColType::StringNull),
+                ("run_id", ColType::StringNull),
             ],
             &[],
         )
@@ -732,15 +752,26 @@ mod tests {
     }
 
     /// An app context on the stub provider with every agent table created.
-    async fn agent_app() -> (AppContext, Arc<AgentRegistry>) {
+    pub(crate) async fn agent_app() -> (AppContext, Arc<AgentRegistry>) {
         let mut ctx = crate::tests_cfg::app::get_app_context().await;
+        if let Some(db) = task::tests::postgres_schema().await {
+            ctx.db = db;
+        }
         ctx.config.agui = Some(AguiConfig {
             provider: ProviderConfig::Stub(ProviderSettings::default()),
             hub: Default::default(),
             execution: Default::default(),
         });
         let m = SchemaManager::new(&ctx.db);
-        let tables: [(&str, Vec<(&str, ColType)>); 8] = [
+        let tables: [(&str, Vec<(&str, ColType)>); 9] = [
+            (
+                "agent_push_configs",
+                vec![
+                    ("task_id", ColType::String),
+                    ("config_id", ColType::String),
+                    ("config", ColType::JsonBinary),
+                ],
+            ),
             (
                 "conversations",
                 vec![
@@ -765,6 +796,7 @@ mod tests {
                     ("model", ColType::StringNull),
                     ("usage", ColType::JsonBinaryNull),
                     ("status", ColType::StringNull),
+                    ("run_id", ColType::StringNull),
                 ],
             ),
             (
@@ -802,6 +834,7 @@ mod tests {
                     ("tags", ColType::JsonBinaryNull),
                     ("metadata", ColType::JsonBinaryNull),
                     ("version", ColType::IntegerWithDefault(1)),
+                    ("task_id", ColType::StringNull),
                 ],
             ),
             (
@@ -832,6 +865,8 @@ mod tests {
                     ("resumed_by", ColType::StringNull),
                     ("finished_at", ColType::TimestampWithTimeZoneNull),
                     ("heartbeat_at", ColType::TimestampWithTimeZoneNull),
+                    ("task_id", ColType::StringNull),
+                    ("status_at", ColType::TimestampWithTimeZoneNull),
                 ],
             ),
             (
@@ -854,7 +889,7 @@ mod tests {
         (ctx, Arc::new(registry))
     }
 
-    async fn conversation(ctx: &AppContext, agent: &str) -> conversations::Model {
+    pub(crate) async fn conversation(ctx: &AppContext, agent: &str) -> conversations::Model {
         conversations::ActiveModel {
             pid: Set(uuid::Uuid::new_v4()),
             agent_id: Set(agent.to_string()),

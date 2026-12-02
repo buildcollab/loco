@@ -260,13 +260,117 @@ abandoned one is marked `failed`). A run that was submitted but never picked up
 minutes. The constants are `task::LEASE`, `task::HEARTBEAT_EVERY` and
 `task::QUEUED_LEASE`.
 
+### Tasks that span runs
+
+A task that pauses for input and is then answered is continued by a new run.
+Both runs carry the same `task_id` (the first run's id); the task's current run
+is the one whose `resumed_by` is empty. `AgentTask::task_id` is therefore the
+stable handle for "this piece of work", and `id` the handle for one run of it.
+Messages record the `run_id` that wrote them and artifacts the `task_id` that
+produced them. A run id is spent once its run settles: starting a run under a
+settled run's id is refused (`409`, `run_already_settled`).
+
 > **Upgrading an existing app:** the task record adds columns to `agent_runs`.
 > Add a migration before upgrading: nullable `agent_id` (string), `scope`
 > (JSONB), `subject` (string), `result` (text), `error` (text), `interrupt`
-> (JSONB), `resumed_by` (string), `finished_at` and `heartbeat_at`
-> (timestamptz). New apps get
+> (JSONB), `resumed_by` (string), `task_id` (string), `finished_at`,
+> `heartbeat_at` and `status_at` (timestamptz); plus nullable `messages.run_id`
+> and `artifacts.task_id` (strings), and — for the A2A interface — an
+> `agent_push_configs` table (`task_id`, `config_id` strings, `config` JSONB).
+> Backfill `task_id = run_id` and `status_at = COALESCE(finished_at,
+> created_at)` on existing runs. New apps get
 > them from `cargo loco generate agent`, along with a unique index on
 > `agent_events (run_id, seq)`.
+
+## A2A: agent-to-agent
+
+With the `a2a` cargo feature, every registered agent is also reachable over the
+[A2A protocol](https://a2a-protocol.org) (v1.0) — by other agents, other
+frameworks, or another deployment of your own app — and a run can call remote
+A2A agents. The protocol types, JSON-RPC and HTTP+JSON bindings, agent-card
+endpoint and push delivery come from the
+[a2a-rs](https://github.com/a2aproject/a2a-rs) crates.
+
+```toml
+loco-rs = { version = "*", features = ["a2a"] }
+```
+
+Mount the interfaces in `after_routes`:
+
+```rust
+use loco_rs::agui::a2a::{self, A2aOptions};
+
+async fn after_routes(router: AxumRouter, ctx: &AppContext) -> Result<AxumRouter> {
+    let opts = A2aOptions::new("https://app.example.com")    // public origin, for the cards
+        .scope(Arc::new(crate::agents::MyScope));            // same ScopeResolver as the controller
+    Ok(router.merge(a2a::router(ctx, Arc::new(crate::agents::registry()), opts)))
+}
+```
+
+For an agent named `support` this serves, under `/a2a/support`:
+
+| Path                            | What                                   |
+|---------------------------------|----------------------------------------|
+| `/.well-known/agent-card.json`  | the agent card (public)                |
+| `/jsonrpc`                      | the JSON-RPC 2.0 binding               |
+| `/message:send`, `/message:stream`, `/tasks`, `/tasks/{id}`, `/tasks/{id}:cancel`, `/tasks/{id}:subscribe`, `/tasks/{id}/pushNotificationConfigs` | the HTTP+JSON binding |
+
+The card is built from the agent: its name, description and
+[`skills()`](#declaring-an-agent) (by default one skill from the name and
+description — override `Agent::skills` to advertise more).
+
+How A2A maps onto what you already have:
+
+| A2A        | Here                                                               |
+|------------|--------------------------------------------------------------------|
+| context    | a conversation (its `pid` is the `contextId`)                      |
+| task       | a [task](#tasks-the-state-of-a-run) and the runs sharing its `task_id` |
+| message    | a run's input; a message to a task waiting on input answers it     |
+| artifact   | the streamed answer (`response`) plus the task's artifacts         |
+
+A message starts an ordinary run, so an A2A task is inline or worker-executed
+per `agui.execution`, runs on one node, outlives the request, and can be
+cancelled. Task state comes from the task record, so `GetTask` and `ListTasks`
+answer correctly from any node; with a DB-backed `agui.hub`, so does
+`SubscribeToTask`.
+
+**Access.** Requests need a bearer JWT (your app's, per `auth.jwt`) unless you
+call `A2aOptions::allow_anonymous()`. The `ScopeResolver` confines a caller to
+their tenant's contexts and tasks; anything outside reads as not found.
+
+**Answering a paused task.** A task in `input-required` carries the agent's
+question as its status message, with the interrupt as a data part. Reply to the
+same `taskId`: for an `ask_user` question the text is the answer; for an
+approval gate send `approve` / `deny`, or a data part `{"approved": true}`.
+An ambiguous reply to an approval gate denies.
+
+**Limits.** A context runs one task at a time — a message that would start a
+second concurrent one gets a task in `rejected`. A working task takes no more
+messages. Push notifications are sent by the node that received the task's
+message while it follows the run; if that node stops, the task still completes
+and stays readable but its remaining notifications are not sent. Inline-bytes
+parts are accepted only as text or JSON (send files and images by URL).
+`auth-required` is never used.
+
+### Calling a remote agent
+
+`A2aSubagent` wraps any A2A agent as a [subagent](#building-blocks-for-richer-agents)
+the parent's model can delegate to:
+
+```rust
+use loco_rs::agui::a2a::A2aSubagent;
+
+let mut subagents = SubagentRegistry::default();
+subagents.register(
+    A2aSubagent::connect("https://agents.example.com/a2a/researcher")
+        .await?
+        .with_bearer(token),
+);
+```
+
+It sends the delegated input, waits for the remote task to settle, and returns
+its text. A remote task that fails, is rejected, or stops to ask for input is
+an error to the parent — a delegated task has nobody to answer for it.
 
 ## Durable execution (background workers)
 

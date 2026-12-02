@@ -475,7 +475,9 @@ mod db {
                     status: Set(TaskState::Submitted.as_stored().to_string()),
                     cancel_requested: Set(false),
                     last_seq: Set(0),
-                    created_at: Set(chrono::Utc::now().fixed_offset()),
+                    created_at: Set(task::now()),
+                    status_at: Set(Some(task::now())),
+                    task_id: Set(Some(run_id.to_string())),
                     ..Default::default()
                 }
                 .insert(&self.db)
@@ -605,10 +607,8 @@ mod db {
             ] {
                 agent_runs::Entity::update_many()
                     .col_expr(agent_runs::Column::Status, Expr::value(to.as_stored()))
-                    .col_expr(
-                        agent_runs::Column::FinishedAt,
-                        Expr::value(chrono::Utc::now().fixed_offset()),
-                    )
+                    .col_expr(agent_runs::Column::StatusAt, Expr::value(task::now()))
+                    .col_expr(agent_runs::Column::FinishedAt, Expr::value(task::now()))
                     .filter(agent_runs::Column::RunId.eq(run_id))
                     .filter(agent_runs::Column::Status.is_in(from))
                     .exec(&self.db)

@@ -83,6 +83,9 @@ pub enum TaskState {
     Failed,
     /// Stopped by an explicit cancel.
     Canceled,
+    /// Refused before it started (e.g. its conversation was busy); see
+    /// [`AgentTask::error`].
+    Rejected,
 }
 
 impl TaskState {
@@ -98,6 +101,7 @@ impl TaskState {
             Self::Completed => "complete",
             Self::Failed => "errored",
             Self::Canceled => "cancelled",
+            Self::Rejected => "rejected",
         }
     }
 
@@ -111,6 +115,7 @@ impl TaskState {
             "complete" => Self::Completed,
             "errored" => Self::Failed,
             "cancelled" => Self::Canceled,
+            "rejected" => Self::Rejected,
             _ => Self::Working,
         }
     }
@@ -118,7 +123,10 @@ impl TaskState {
     /// Whether the run is over for good.
     #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Canceled)
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Canceled | Self::Rejected
+        )
     }
 
     /// Whether the run has stopped producing — terminal, or paused on input.
@@ -143,8 +151,15 @@ pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
 /// before it stops holding its conversation.
 pub const QUEUED_LEASE: Duration = Duration::from_secs(300);
 
-fn now() -> chrono::DateTime<chrono::FixedOffset> {
-    chrono::Utc::now().fixed_offset()
+/// The current time, at microsecond precision — what every backend stores, so
+/// a timestamp read back compares equal to the one written.
+pub(crate) fn now() -> chrono::DateTime<chrono::FixedOffset> {
+    use chrono::SubsecRound;
+    chrono::Utc::now().trunc_subsecs(6).fixed_offset()
+}
+
+fn stamp() -> sea_orm::sea_query::SimpleExpr {
+    Expr::value(now())
 }
 
 fn ago(d: Duration) -> chrono::DateTime<chrono::FixedOffset> {
@@ -172,8 +187,15 @@ pub struct AgentTask {
     pub conversation_id: Option<i32>,
     /// The agent's registry name.
     pub agent: Option<String>,
+    /// The task this run is a segment of. Equal to `id` unless the run answers
+    /// an interrupt, in which case it is the task of the run it continues: a
+    /// task that pauses for input and is resumed keeps one `task_id` across its
+    /// runs, and its current run is the one whose `resumed_by` is empty.
+    pub task_id: String,
     /// Lifecycle state.
     pub state: TaskState,
+    /// When `state` last changed.
+    pub status_at: chrono::DateTime<chrono::FixedOffset>,
     /// A cancel was requested and the run has not settled yet.
     pub cancel_requested: bool,
     /// The assistant text the run produced (set once the run settles).
@@ -201,6 +223,8 @@ impl From<agent_runs::Model> for AgentTask {
     fn from(m: agent_runs::Model) -> Self {
         let state = TaskState::from_stored(&m.status);
         Self {
+            task_id: m.task_id.unwrap_or_else(|| m.run_id.clone()),
+            status_at: m.status_at.or(m.finished_at).unwrap_or(m.created_at),
             id: m.run_id,
             conversation_id: m.conversation_id,
             agent: m.agent_id,
@@ -251,25 +275,37 @@ async fn find_row(db: &DatabaseConnection, run_id: &str) -> Result<Option<agent_
 /// # Errors
 /// Propagates DB errors.
 pub async fn submit(db: &DatabaseConnection, new: NewTask) -> Result<AgentTask> {
+    // A run that answers an interrupt continues the paused run's task.
+    let mut task_id = new.run_id.clone();
     if new.resumes {
         if let Some(conversation_id) = new.conversation_id {
+            let paused = || {
+                Condition::all()
+                    .add(agent_runs::Column::ConversationId.eq(conversation_id))
+                    .add(agent_runs::Column::Status.eq(TaskState::InputRequired.as_stored()))
+                    .add(agent_runs::Column::RunId.ne(new.run_id.clone()))
+            };
+            if let Some(row) = agent_runs::Entity::find()
+                .filter(paused())
+                .order_by_desc(agent_runs::Column::Id)
+                .one(db)
+                .await?
+            {
+                task_id = row.task_id.unwrap_or(row.run_id);
+            }
             agent_runs::Entity::update_many()
                 .col_expr(
                     agent_runs::Column::Status,
                     Expr::value(TaskState::Completed.as_stored()),
                 )
+                .col_expr(agent_runs::Column::StatusAt, stamp())
                 .col_expr(
                     agent_runs::Column::ResumedBy,
                     Expr::value(new.run_id.clone()),
                 )
                 .col_expr(agent_runs::Column::Interrupt, Expr::value(None::<Value>))
-                .col_expr(
-                    agent_runs::Column::FinishedAt,
-                    Expr::value(chrono::Utc::now().fixed_offset()),
-                )
-                .filter(agent_runs::Column::ConversationId.eq(conversation_id))
-                .filter(agent_runs::Column::Status.eq(TaskState::InputRequired.as_stored()))
-                .filter(agent_runs::Column::RunId.ne(new.run_id.clone()))
+                .col_expr(agent_runs::Column::FinishedAt, stamp())
+                .filter(paused())
                 .exec(db)
                 .await?;
         }
@@ -289,6 +325,8 @@ pub async fn submit(db: &DatabaseConnection, new: NewTask) -> Result<AgentTask> 
     };
     // Unclaimed, as of now.
     am.created_at = Set(now());
+    am.status_at = Set(Some(now()));
+    am.task_id = Set(Some(task_id));
     am.heartbeat_at = Set(None);
     am.status = Set(TaskState::Submitted.as_stored().to_string());
     am.cancel_requested = Set(false);
@@ -379,6 +417,7 @@ pub async fn request_cancel(db: &DatabaseConnection, run_id: &str) -> Result<boo
     let flagged = agent_runs::Entity::update_many()
         .col_expr(agent_runs::Column::CancelRequested, Expr::value(true))
         .col_expr(agent_runs::Column::Status, Expr::value(CANCELLING))
+        .col_expr(agent_runs::Column::StatusAt, stamp())
         .filter(agent_runs::Column::RunId.eq(run_id))
         .filter(agent_runs::Column::Status.is_in(OPEN_STATUSES))
         .exec(db)
@@ -391,6 +430,7 @@ pub async fn request_cancel(db: &DatabaseConnection, run_id: &str) -> Result<boo
             agent_runs::Column::Status,
             Expr::value(TaskState::Canceled.as_stored()),
         )
+        .col_expr(agent_runs::Column::StatusAt, stamp())
         .col_expr(agent_runs::Column::Interrupt, Expr::value(None::<Value>))
         .col_expr(
             agent_runs::Column::FinishedAt,
@@ -439,6 +479,7 @@ pub async fn claim(db: &DatabaseConnection, run_id: &str) -> Result<Claim> {
             agent_runs::Column::Status,
             Expr::value(TaskState::Working.as_stored()),
         )
+        .col_expr(agent_runs::Column::StatusAt, stamp())
         .col_expr(agent_runs::Column::HeartbeatAt, Expr::value(now()))
         .filter(agent_runs::Column::RunId.eq(run_id))
         .filter(
@@ -460,6 +501,7 @@ pub async fn claim(db: &DatabaseConnection, run_id: &str) -> Result<Claim> {
             agent_runs::Column::Status,
             Expr::value(TaskState::Canceled.as_stored()),
         )
+        .col_expr(agent_runs::Column::StatusAt, stamp())
         .col_expr(agent_runs::Column::FinishedAt, Expr::value(now()))
         .filter(agent_runs::Column::RunId.eq(run_id))
         .filter(agent_runs::Column::Status.eq(CANCELLING))
@@ -509,6 +551,7 @@ pub async fn expire_if_stale(db: &DatabaseConnection, run_id: &str) -> Result<bo
             agent_runs::Column::Status,
             Expr::value(TaskState::Failed.as_stored()),
         )
+        .col_expr(agent_runs::Column::StatusAt, stamp())
         .col_expr(
             agent_runs::Column::Error,
             Expr::value("run abandoned: its executor stopped responding"),
@@ -528,8 +571,9 @@ pub async fn expire_if_stale(db: &DatabaseConnection, run_id: &str) -> Result<bo
         .is_none_or(|row| TaskState::from_stored(&row.status).is_settled()))
 }
 
-/// Fail a task that was opened but will not run (e.g. its conversation turned
-/// out to be busy). Only an unsettled task is touched.
+/// Refuse a task that was opened but will not run (e.g. its conversation turned
+/// out to be busy): it ends [`TaskState::Rejected`] with `reason` as its error.
+/// Only an unsettled task is touched.
 ///
 /// # Errors
 /// Propagates DB errors.
@@ -537,8 +581,9 @@ pub async fn reject(db: &DatabaseConnection, run_id: &str, reason: &str) -> Resu
     agent_runs::Entity::update_many()
         .col_expr(
             agent_runs::Column::Status,
-            Expr::value(TaskState::Failed.as_stored()),
+            Expr::value(TaskState::Rejected.as_stored()),
         )
+        .col_expr(agent_runs::Column::StatusAt, stamp())
         .col_expr(agent_runs::Column::Error, Expr::value(reason))
         .col_expr(agent_runs::Column::FinishedAt, Expr::value(now()))
         .filter(agent_runs::Column::RunId.eq(run_id))
@@ -562,13 +607,36 @@ pub async fn record(
 ) -> Result<()> {
     let update = agent_runs::Entity::update_many().filter(agent_runs::Column::RunId.eq(run_id));
     let result = (!text.is_empty()).then(|| text.to_string());
-    let now = || Expr::value(chrono::Utc::now().fixed_offset());
+    // A cancel that was requested wins: whatever the run then reports, the task
+    // ends canceled. (Once a caller has been told a task is canceled it must
+    // not turn out completed.)
+    if matches!(
+        ev,
+        AgentEvent::RunFinished { .. } | AgentEvent::RunError { .. }
+    ) {
+        let cancelled = agent_runs::Entity::update_many()
+            .col_expr(
+                agent_runs::Column::Status,
+                Expr::value(TaskState::Canceled.as_stored()),
+            )
+            .col_expr(agent_runs::Column::StatusAt, stamp())
+            .col_expr(agent_runs::Column::Result, Expr::value(result.clone()))
+            .col_expr(agent_runs::Column::FinishedAt, stamp())
+            .filter(agent_runs::Column::RunId.eq(run_id))
+            .filter(agent_runs::Column::Status.eq(CANCELLING))
+            .exec(db)
+            .await?;
+        if cancelled.rows_affected > 0 {
+            return Ok(());
+        }
+    }
     let status = |s: TaskState| Expr::value(s.as_stored());
     let update = match ev {
         // Only a submitted run starts working: a cancel that raced ahead stays
         // `cancelling`.
         AgentEvent::RunStarted { .. } => update
             .col_expr(agent_runs::Column::Status, status(TaskState::Working))
+            .col_expr(agent_runs::Column::StatusAt, stamp())
             .filter(agent_runs::Column::Status.eq(TaskState::Submitted.as_stored())),
         AgentEvent::RunFinished {
             outcome: RunOutcome::Interrupt,
@@ -576,6 +644,7 @@ pub async fn record(
             ..
         } => update
             .col_expr(agent_runs::Column::Status, status(TaskState::InputRequired))
+            .col_expr(agent_runs::Column::StatusAt, stamp())
             .col_expr(
                 agent_runs::Column::Interrupt,
                 Expr::value(
@@ -593,14 +662,16 @@ pub async fn record(
             };
             update
                 .col_expr(agent_runs::Column::Status, status(state))
+                .col_expr(agent_runs::Column::StatusAt, stamp())
                 .col_expr(agent_runs::Column::Result, Expr::value(result))
-                .col_expr(agent_runs::Column::FinishedAt, now())
+                .col_expr(agent_runs::Column::FinishedAt, stamp())
         }
         AgentEvent::RunError { message, .. } => update
             .col_expr(agent_runs::Column::Status, status(TaskState::Failed))
+            .col_expr(agent_runs::Column::StatusAt, stamp())
             .col_expr(agent_runs::Column::Error, Expr::value(message.clone()))
             .col_expr(agent_runs::Column::Result, Expr::value(result))
-            .col_expr(agent_runs::Column::FinishedAt, now()),
+            .col_expr(agent_runs::Column::FinishedAt, stamp()),
         _ => return Ok(()),
     };
     update.exec(db).await?;
@@ -683,10 +754,30 @@ pub(crate) mod tests {
     use crate::agui::transport::NullSink;
     use crate::schema::{create_table, ColType};
 
+    /// Run the agent tests on Postgres instead of in-memory SQLite: when
+    /// `AGUI_TEST_DATABASE_URL` is set, a connection to a fresh, private schema
+    /// of that database (so tests stay independent and can run in parallel).
+    pub(crate) async fn postgres_schema() -> Option<DatabaseConnection> {
+        use sea_orm::ConnectionTrait;
+        let url = std::env::var("AGUI_TEST_DATABASE_URL").ok()?;
+        let schema = format!("agui_test_{}", Uuid::new_v4().simple());
+        let admin = sea_orm::Database::connect(&url).await.expect("connect");
+        admin
+            .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("create schema");
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.set_schema_search_path(schema).max_connections(5);
+        Some(sea_orm::Database::connect(opts).await.expect("connect"))
+    }
+
     /// Create the `agent_runs` + `agent_events` tables as the generated
     /// migration does, on a fresh in-memory database.
     pub(crate) async fn db_with_run_tables() -> DatabaseConnection {
-        let ctx = crate::tests_cfg::app::get_app_context().await;
+        let mut ctx = crate::tests_cfg::app::get_app_context().await;
+        if let Some(db) = postgres_schema().await {
+            ctx.db = db;
+        }
         let m = SchemaManager::new(&ctx.db);
         create_table(
             &m,
@@ -708,6 +799,8 @@ pub(crate) mod tests {
                 ("resumed_by", ColType::StringNull),
                 ("finished_at", ColType::TimestampWithTimeZoneNull),
                 ("heartbeat_at", ColType::TimestampWithTimeZoneNull),
+                ("task_id", ColType::StringNull),
+                ("status_at", ColType::TimestampWithTimeZoneNull),
             ],
             &[],
         )

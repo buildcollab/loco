@@ -505,6 +505,37 @@ use axum::response::Response;
 /// middleware over [`routes`] for stricter policies.
 struct PrincipalExtract(Principal);
 
+/// The [`Principal`] a request's bearer JWT identifies, or the anonymous
+/// principal when the token is missing or invalid.
+#[cfg(feature = "auth_jwt")]
+pub(crate) fn principal_from_parts(
+    parts: &axum::http::request::Parts,
+    ctx: &AppContext,
+) -> Principal {
+    use crate::controller::extractor::auth;
+    match auth::extract_jwt_from_request_parts(parts, ctx) {
+        Ok(jwt) => {
+            let scopes = jwt
+                .claims
+                .claims
+                .get("scopes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Principal {
+                subject: Some(jwt.claims.pid.clone()),
+                scopes,
+                claims: serde_json::to_value(&jwt.claims.claims).unwrap_or(Value::Null),
+            }
+        }
+        Err(_) => Principal::default(),
+    }
+}
+
 #[cfg(feature = "auth_jwt")]
 impl<S> axum::extract::FromRequestParts<S> for PrincipalExtract
 where
@@ -517,29 +548,11 @@ where
         parts: &mut axum::http::request::Parts,
         state: &S,
     ) -> std::result::Result<Self, Self::Rejection> {
-        use crate::controller::extractor::auth;
-        let principal = match auth::extract_jwt_from_request_parts(parts, state) {
-            Ok(jwt) => {
-                let scopes = jwt
-                    .claims
-                    .claims
-                    .get("scopes")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Principal {
-                    subject: Some(jwt.claims.pid.clone()),
-                    scopes,
-                    claims: serde_json::to_value(&jwt.claims.claims).unwrap_or(Value::Null),
-                }
-            }
-            Err(_) => Principal::default(),
-        };
-        Ok(Self(principal))
+        use axum::extract::FromRef;
+        Ok(Self(principal_from_parts(
+            parts,
+            &AppContext::from_ref(state),
+        )))
     }
 }
 
