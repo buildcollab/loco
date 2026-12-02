@@ -12,7 +12,9 @@
 //!
 //! ## Pieces
 //!
-//! - [`protocol`] — AG-UI wire event types + message-part builders.
+//! - [`event`] — [`AgentEvent`], the protocol-neutral event the run-loop emits
+//!   (its JSON form is the AG-UI event shape).
+//! - [`protocol`] — AG-UI request bodies + message-part builders.
 //! - [`provider`] — the [`provider::Provider`] LLM abstraction, an
 //!   OpenRouter-backed [`provider::RigProvider`], and a network-free
 //!   [`provider::StubProvider`].
@@ -48,6 +50,13 @@
 //! - [`controller::routes`] — the reusable HTTP router (list / open / run /
 //!   stream / cancel).
 //! - [`worker`] — durable, background-worker-driven runs (`agui.execution`).
+//! - [`task`] — the task record: each run's durable state and outcome
+//!   ([`AgentTask`], [`TaskState`]), kept in step with its events.
+//!
+//! ## A2A (behind `a2a`)
+//!
+//! `a2a` serves the registered agents over the Agent2Agent protocol and wraps
+//! remote A2A agents as subagents, built on the a2a-rs crates.
 //!
 //! `cargo loco generate agent <name>` now scaffolds only the migration and the
 //! per-agent modules (prompt / tools / hooks) plus a one-line controller that
@@ -58,7 +67,7 @@
 //! let agent = registry.get(&conversation.agent_id)?;               // resolve by id
 //! let hub = run_hub(&ctx);                                         // in-mem or DB-backed
 //! let handle = hub.start(&run_id).await?;                          // buffer + cancel token
-//! service::set_active_run(&ctx.db, conv.id, Some(&run_id)).await?; // resumable/cancellable
+//! service::acquire_active_run(&ctx.db, conv.id, None, &run_id).await?; // one run at a time (else 409)
 //! match execution {                                               // agui.execution
 //!     Inline => worker::spawn_inline(ctx.clone(), registry, args, handle.cancel),
 //!     Worker => worker::RunAgentJob::perform_later(&ctx, args).await?, // durable
@@ -77,8 +86,14 @@ pub mod agent;
 pub mod artifact;
 pub mod context;
 pub mod eval;
+pub mod event;
 pub mod guardrail;
 pub mod hub;
+#[cfg(all(
+    feature = "with-db",
+    any(feature = "cable_redis", feature = "bg_redis")
+))]
+pub mod hub_redis;
 pub mod interact;
 pub mod memory;
 pub mod protocol;
@@ -92,6 +107,8 @@ pub mod workflow;
 // DB-backed pieces (previously generated into every app): the framework-owned
 // entities, the `ConversationStore`, config-driven factories, the reusable HTTP
 // router, and the durable worker. Enabled together with the `with-db` feature.
+#[cfg(feature = "a2a")]
+pub mod a2a;
 #[cfg(feature = "with-db")]
 pub mod context_tool;
 #[cfg(feature = "with-db")]
@@ -107,11 +124,13 @@ pub mod state_tool;
 #[cfg(feature = "with-db")]
 pub mod store;
 #[cfg(feature = "with-db")]
+pub mod task;
+#[cfg(feature = "with-db")]
 pub mod worker;
 
 // Flat re-exports for ergonomic `use loco_rs::agui::{...}`.
 pub use agent::{
-    react_planner, Agent, AgentCtx, AgentHooks, AgentRegistry, NoopHooks, Principal, RunCtx,
+    react_planner, Agent, AgentCtx, AgentHooks, AgentRegistry, NoopHooks, Principal, RunCtx, Skill,
 };
 pub use artifact::builtin_artifact_tools;
 pub use context::{
@@ -121,6 +140,7 @@ pub use context::{
 #[cfg(feature = "with-db")]
 pub use context_tool::builtin_context_tools;
 pub use eval::{run_case, run_suite, EvalCase, EvalOutcome};
+pub use event::AgentEvent;
 pub use guardrail::{BudgetLimiter, Guardrail, NoGuardrail, TokenBudget, Unlimited};
 pub use hub::{
     channel_stream, in_memory, HubEvent, HubEventStream, HubSink, InMemoryRunHub, RunHandle,
@@ -141,6 +161,8 @@ pub use service::{
 pub use state_tool::builtin_state_tools;
 #[cfg(feature = "with-db")]
 pub use store::{DbArtifactStore, DbMemoryStore, DbStore};
+#[cfg(feature = "with-db")]
+pub use task::{AgentTask, NewTask, TaskFilter, TaskSink, TaskState};
 #[cfg(feature = "with-db")]
 pub use worker::{
     dispatch_run, execute, spawn_inline, start_run, RunAgentJob, RunArgs, StartedRun,

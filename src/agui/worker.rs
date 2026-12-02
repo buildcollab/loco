@@ -50,12 +50,13 @@ use super::entities::conversations;
 use super::hub::{run_hub, HubSink};
 use super::interact::builtin_interact_tools;
 use super::memory::builtin_memory_tools;
-use super::protocol::{AguiEvent, RunAgentInput};
+use super::protocol::{AgentEvent, RunAgentInput, RunOutcome};
 use super::runtime::{resume, run_turn, ConversationStore, RunParams};
 use super::service;
 use super::state_tool::builtin_state_tools;
 use super::store::{DbArtifactStore, DbMemoryStore, DbStore};
 use super::subagent::CompositeToolExecutor;
+use super::task::{self, Claim, NewTask, TaskSink};
 use super::transport::EventSink;
 use crate::app::AppContext;
 use crate::bgworker::BackgroundWorker;
@@ -96,6 +97,18 @@ async fn seed_turn(store: &DbStore, input: &RunAgentInput) -> Result<()> {
 /// loop publishing to the run hub. Finalizes by finishing the hub and clearing
 /// the conversation's active run. Shared by [`spawn_inline`] and [`RunAgentJob`].
 ///
+/// Only one node executes a given run: this first [claims](task::claim) the
+/// run's task, and returns `Ok(())` without doing anything when another node
+/// holds it (a job the queue delivered twice) or it has already settled. While
+/// the run is in flight it [heartbeats](task::heartbeat), so that if this node
+/// dies a retried job can take the run over.
+///
+/// Events go through a [`TaskSink`], which keeps the run's
+/// [task record](super::task) in step. A failure before the loop starts (the
+/// conversation or agent is gone, the prompt cannot be built) is reported the
+/// same way as one inside it — a `RUN_ERROR` event and a failed task — so a
+/// subscriber is never left tailing a run that will not produce.
+///
 /// The conversation's `active_run_id` is expected to already be set by the
 /// caller ([`dispatch_run`]) before dispatch, so a client that reconnects to
 /// `GET .../stream` sees the run immediately. The user message, by contrast, is
@@ -103,13 +116,122 @@ async fn seed_turn(store: &DbStore, input: &RunAgentInput) -> Result<()> {
 ///
 /// # Errors
 /// Propagates a failure to resolve the conversation/agent, seed the message, or
-/// build the system prompt. A failure inside the run loop is logged and returned
-/// after the hub is finished.
+/// build the system prompt, and a failure inside the run loop. Either is logged
+/// and returned after the hub is finished.
 pub async fn execute(
     ctx: &AppContext,
     registry: &AgentRegistry,
     args: &RunArgs,
     cancel: CancellationToken,
+) -> Result<()> {
+    let hub = run_hub(ctx);
+    match task::claim(&ctx.db, &args.run_id).await? {
+        Claim::Claimed => {}
+        Claim::Taken => {
+            tracing::info!(
+                target: "loco_rs::agui",
+                run_id = %args.run_id, "run is held by another executor or already settled; skipping"
+            );
+            return Ok(());
+        }
+        // Cancelled while still waiting to be picked up: tell subscribers and
+        // close the run without executing anything.
+        Claim::Cancelled => {
+            let _ = hub
+                .publish(
+                    &args.run_id,
+                    &AgentEvent::RunFinished {
+                        thread_id: args.conversation_pid.clone(),
+                        run_id: args.run_id.clone(),
+                        outcome: RunOutcome::Cancelled,
+                        interrupt: None,
+                    },
+                )
+                .await;
+            let _ = hub.finish(&args.run_id).await;
+            let _ = service::release_active_run(&ctx.db, &args.run_id).await;
+            #[cfg(feature = "a2a")]
+            super::a2a::push::notify(&ctx.db, &args.run_id, super::a2a::push::Moment::Settled)
+                .await;
+            return Ok(());
+        }
+    }
+    // This node now owns the run. Tell the task's webhooks it has started; on
+    // its own task, so a slow webhook does not hold the run up.
+    #[cfg(feature = "a2a")]
+    let announced = tokio::spawn({
+        let (db, run_id) = (ctx.db.clone(), args.run_id.clone());
+        async move {
+            super::a2a::push::notify(&db, &run_id, super::a2a::push::Moment::Started).await;
+        }
+    });
+    let beat = AbortOnDrop(tokio::spawn({
+        let (db, run_id) = (ctx.db.clone(), args.run_id.clone());
+        async move {
+            loop {
+                tokio::time::sleep(task::HEARTBEAT_EVERY).await;
+                let _ = task::heartbeat(&db, &run_id).await;
+            }
+        }
+    }));
+
+    let sink: Arc<RunSink> = Arc::new(TaskSink::new(
+        HubSink::new(hub.clone(), args.run_id.clone()),
+        ctx.db.clone(),
+        args.run_id.clone(),
+    ));
+    let result = drive(ctx, registry, args, cancel, &sink).await;
+    drop(beat);
+    if let Err(err) = &result {
+        tracing::error!(target: "loco_rs::agui", error = %err, run_id = %args.run_id, "agent run failed");
+        // The run loop reports its own failures; this covers one that happened
+        // before the loop could.
+        if !sink.is_settled() {
+            let _ = sink
+                .emit(AgentEvent::RunError {
+                    message: err.to_string(),
+                    code: None,
+                })
+                .await;
+        }
+    }
+    let _ = hub.finish(&args.run_id).await;
+    // Only if the conversation still points at this run — a run that was
+    // superseded must not clear its successor's slot.
+    let _ = service::release_active_run(&ctx.db, &args.run_id).await;
+    // The run has settled and its record says so. Tell the task's webhooks —
+    // from here, the node that ran it, so this does not depend on the node
+    // that took the request still being there.
+    // After the start has been announced, so a webhook hears the two in order
+    // (and the start is not lost to the clean-up that follows a terminal task).
+    #[cfg(feature = "a2a")]
+    {
+        let _ = announced.await;
+        super::a2a::push::notify(&ctx.db, &args.run_id, super::a2a::push::Moment::Settled).await;
+    }
+    result
+}
+
+/// Aborts the wrapped task when dropped, so the heartbeat stops however
+/// [`execute`] ends (including being cancelled itself).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The sink a run emits into: the run hub, with the task record kept in step.
+type RunSink = TaskSink<HubSink>;
+
+/// The body of [`execute`]: everything up to and including the run loop.
+async fn drive(
+    ctx: &AppContext,
+    registry: &AgentRegistry,
+    args: &RunArgs,
+    cancel: CancellationToken,
+    sink: &Arc<RunSink>,
 ) -> Result<()> {
     let uuid =
         Uuid::parse_str(&args.conversation_pid).map_err(|e| Error::Message(e.to_string()))?;
@@ -122,7 +244,12 @@ pub async fn execute(
         .get(&conversation.agent_id)
         .ok_or(Error::NotFound)?;
 
-    let store = DbStore::new(ctx.db.clone(), conversation.id);
+    let store = DbStore::new(ctx.db.clone(), conversation.id).with_run(args.run_id.clone());
+    // The task this run is a segment of (its own id unless it answers an
+    // interrupt), so what it produces is attributed to the task.
+    let task_id = task::get(&ctx.db, &args.run_id)
+        .await?
+        .map_or_else(|| args.run_id.clone(), |t| t.task_id);
     seed_turn(&store, &args.input).await?;
 
     // Rebuild all request-scoped dependencies here, on the *executing* node,
@@ -156,14 +283,11 @@ pub async fn execute(
         provider.set_response_format(schema);
     }
 
-    let hub = run_hub(ctx);
-    let sink: Arc<HubSink> = Arc::new(HubSink::new(hub.clone(), args.run_id.clone()));
-
     // The run's tool context: app deps, principal, scope, token resolver, the
     // (hub) event sink so tools can emit `CUSTOM` events, and the conversation's
     // artifact store.
     let artifacts: Arc<dyn ArtifactStore> =
-        Arc::new(DbArtifactStore::new(ctx.db.clone(), conversation.id));
+        Arc::new(DbArtifactStore::new(ctx.db.clone(), conversation.id).with_task(task_id));
     let memory: Arc<dyn MemoryStore> = Arc::new(DbMemoryStore::new(
         ctx.db.clone(),
         conversation.scope.clone(),
@@ -204,7 +328,7 @@ pub async fn execute(
     // before the run produces any deltas.
     if let Some(state) = conversation.state.clone() {
         let _ = sink
-            .emit(AguiEvent::StateSnapshot { snapshot: state })
+            .emit(AgentEvent::StateSnapshot { snapshot: state })
             .await;
     }
 
@@ -223,7 +347,7 @@ pub async fn execute(
         cancel,
     };
 
-    let result = if let Some(item) = args.input.resume.first().cloned() {
+    if let Some(item) = args.input.resume.first().cloned() {
         resume(
             &store,
             tools,
@@ -236,13 +360,7 @@ pub async fn execute(
         .await
     } else {
         run_turn(&store, tools, &provider, sink.as_ref(), &params, &authz).await
-    };
-    if let Err(err) = &result {
-        tracing::error!(target: "loco_rs::agui", error = %err, run_id = %args.run_id, "agent run failed");
     }
-    let _ = hub.finish(&args.run_id).await;
-    let _ = service::clear_active_run(&ctx.db, conversation.id).await;
-    result
 }
 
 /// Drive a run on an in-process background task (the inline execution path).
@@ -258,25 +376,132 @@ pub fn spawn_inline(
     });
 }
 
-/// Start a run on an existing conversation: register it in the hub, mark it as
-/// the conversation's active run, then drive it — durably onto the background
+/// Start a run on an existing conversation: open its [task](super::task),
+/// register it in the hub, mark it as the conversation's active run, then drive
+/// it — durably onto the background
 /// queue when `agui.execution=worker` (and a `BackgroundQueue` is configured),
 /// otherwise inline. Shared by the HTTP controller and [`start_run`].
 ///
 /// The triggering message is not persisted here — [`execute`] seeds it — so the
 /// same call works whether the run is picked up now (inline) or later (worker).
 ///
+/// A conversation runs one thing at a time. If it already has a live run this
+/// refuses with `409 Conflict` (`run_in_progress`) and starts nothing. A run
+/// that is no longer live — settled, or abandoned by a dead executor (see
+/// [`task::expire_if_stale`]) — does not hold the conversation.
+///
 /// # Errors
-/// Propagates hub / DB errors, or an enqueue failure in worker mode.
+/// `409 Conflict` while the conversation has a live run; otherwise propagates
+/// hub / DB errors, or an enqueue failure in worker mode.
 pub async fn dispatch_run(
     ctx: &AppContext,
     registry: &Arc<AgentRegistry>,
     conversation_id: i32,
     args: RunArgs,
 ) -> Result<()> {
+    let conversation = conversations::Entity::find_by_id(conversation_id)
+        .one(&ctx.db)
+        .await?
+        .ok_or(Error::NotFound)?;
+    // Refuse while the conversation's current run is live. This comes before
+    // the task is opened: re-posting a live run's own id must not reset it.
+    let holder = conversation.active_run_id.clone();
+    if let Some(current) = &holder {
+        if !task::expire_if_stale(&ctx.db, current).await? {
+            return Err(run_in_progress());
+        }
+    }
+    // A run id names one run. Once that run has settled the id is spent: a
+    // settled task is never restarted.
+    if task::get(&ctx.db, &args.run_id)
+        .await?
+        .is_some_and(|t| t.state.is_settled())
+    {
+        return Err(Error::CustomError(
+            axum::http::StatusCode::CONFLICT,
+            crate::controller::ErrorDetail::new(
+                "run_already_settled",
+                "this run id has already been used by a run that settled",
+            ),
+        ));
+    }
+    task::submit(
+        &ctx.db,
+        NewTask {
+            run_id: args.run_id.clone(),
+            conversation_id: Some(conversation.id),
+            agent: Some(conversation.agent_id),
+            scope: conversation.scope,
+            subject: args.principal.subject.clone(),
+            resumes: !args.input.resume.is_empty(),
+        },
+    )
+    .await?;
+    // Take the conversation, atomically: of two requests racing past the check
+    // above, one gets the slot. The slot can also change under us for a benign
+    // reason — the run that held it settled and released it just now (a user
+    // answering an approval the moment it appears) — so on a miss, look at who
+    // holds it now and try again against that.
+    let mut expected = holder;
+    let mut acquired = false;
+    for _ in 0..3 {
+        if service::acquire_active_run(&ctx.db, conversation_id, expected.as_deref(), &args.run_id)
+            .await?
+        {
+            acquired = true;
+            break;
+        }
+        let current = conversations::Entity::find_by_id(conversation_id)
+            .one(&ctx.db)
+            .await?
+            .and_then(|c| c.active_run_id);
+        match &current {
+            // The same request sent twice: the other copy won, and the task is
+            // its to run.
+            Some(run) if *run == args.run_id => return Err(run_in_progress()),
+            Some(run) if !task::expire_if_stale(&ctx.db, run).await? => break,
+            _ => expected = current,
+        }
+    }
+    if !acquired {
+        // The task just opened will never run.
+        task::reject(
+            &ctx.db,
+            &args.run_id,
+            "conversation already has a run in progress",
+        )
+        .await?;
+        return Err(run_in_progress());
+    }
+    let started = start_claimed(ctx, registry, &args).await;
+    if let Err(err) = &started {
+        // Nothing will execute this run: fail it and free the conversation.
+        let _ = task::reject(&ctx.db, &args.run_id, &err.to_string()).await;
+        let _ = service::release_active_run(&ctx.db, &args.run_id).await;
+    }
+    started
+}
+
+fn run_in_progress() -> Error {
+    Error::CustomError(
+        axum::http::StatusCode::CONFLICT,
+        crate::controller::ErrorDetail::new(
+            "run_in_progress",
+            "this conversation already has a run in progress",
+        ),
+    )
+}
+
+/// Register the run in the hub and hand it to the configured executor. The
+/// caller holds the conversation's active-run slot.
+async fn start_claimed(
+    ctx: &AppContext,
+    registry: &Arc<AgentRegistry>,
+    args: &RunArgs,
+) -> Result<()> {
+    let args = args.clone();
     let hub = run_hub(ctx);
     let handle = hub.start(&args.run_id).await?;
-    service::set_active_run(&ctx.db, conversation_id, Some(&args.run_id)).await?;
 
     let execution = ctx
         .config
@@ -307,8 +532,9 @@ pub async fn dispatch_run(
 }
 
 /// A headless run that was started: the new conversation's public id and the run
-/// id, so a caller can later read the result from `messages` or attach to the
-/// stream (`GET .../stream`).
+/// id, so a caller can later poll the run's [task](super::task)
+/// ([`task::get`](super::task::get)) for its state and result, read `messages`,
+/// or attach to the stream (`GET .../stream`).
 #[derive(Debug, Clone)]
 pub struct StartedRun {
     /// Public id (`pid`) of the conversation opened for the run.
@@ -339,7 +565,7 @@ pub struct StartedRun {
 ///     Principal::default(),
 ///     None, // or Some(json!({ "organization_id": 42 })) to tenant the run
 /// ).await?;
-/// // later: read `messages` for conversation `run.conversation_pid`
+/// // later: `loco_rs::agui::task::get(&ctx.db, &run.run_id)` → state + result
 /// ```
 ///
 /// `scope` is the tenancy value stamped on the opened conversation (the same
@@ -437,7 +663,7 @@ impl BackgroundWorker<RunArgs> for RunAgentJob {
 }
 
 #[cfg(all(test, feature = "agui", feature = "with-db"))]
-mod tests {
+pub(crate) mod tests {
     use sea_orm::{EntityTrait, PaginatorTrait};
     use sea_orm_migration::SchemaManager;
 
@@ -466,6 +692,7 @@ mod tests {
                 ("model", ColType::StringNull),
                 ("usage", ColType::JsonBinaryNull),
                 ("status", ColType::StringNull),
+                ("run_id", ColType::StringNull),
             ],
             &[],
         )
@@ -523,5 +750,439 @@ mod tests {
         };
         seed_turn(&store, &empty).await.unwrap();
         assert_eq!(messages::Entity::find().count(&store.db).await.unwrap(), 0);
+    }
+
+    // ---- End-to-end: dispatch → run loop (stub provider) → task record ----
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures_util::StreamExt;
+    use sea_orm::{ActiveModelTrait, Set};
+
+    use super::{dispatch_run, execute, AgentRegistry, Principal, RunArgs};
+    use crate::agui::agent::{Agent, AgentCtx};
+    use crate::agui::entities::conversations;
+    use crate::agui::hub::run_hub;
+    use crate::agui::task::NewTask;
+    use crate::agui::task::{self, AgentTask, TaskState};
+    use crate::agui::tool::Tools;
+    use crate::app::AppContext;
+    use crate::config::{AguiConfig, ProviderConfig, ProviderSettings};
+
+    struct Echo;
+
+    #[async_trait::async_trait]
+    impl Agent for Echo {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn model(&self) -> String {
+            "stub-model".to_string()
+        }
+        async fn system_prompt(&self, _ctx: &AgentCtx<'_>) -> crate::Result<String> {
+            Ok("You echo.".to_string())
+        }
+        fn tools(&self) -> Tools {
+            Tools::new()
+        }
+    }
+
+    /// An app context on the stub provider with every agent table created.
+    pub(crate) async fn agent_app() -> (AppContext, Arc<AgentRegistry>) {
+        let mut ctx = crate::tests_cfg::app::get_app_context().await;
+        if let Some(db) = task::tests::postgres_schema().await {
+            ctx.db = db;
+        }
+        // With `AGUI_TEST_REDIS_URL` set, runs stream through the Redis hub.
+        #[cfg(any(feature = "cable_redis", feature = "bg_redis"))]
+        if let Some(url) = crate::agui::hub_redis::tests::redis_url() {
+            let hub: Arc<dyn crate::agui::hub::RunHub> = Arc::new(
+                crate::agui::hub_redis::tests::test_hub(ctx.db.clone(), &url),
+            );
+            ctx.shared_store.insert(hub);
+        }
+        ctx.config.agui = Some(AguiConfig {
+            provider: ProviderConfig::Stub(ProviderSettings::default()),
+            hub: Default::default(),
+            execution: Default::default(),
+        });
+        let m = SchemaManager::new(&ctx.db);
+        let tables: [(&str, Vec<(&str, ColType)>); 9] = [
+            (
+                "agent_push_configs",
+                vec![
+                    ("task_id", ColType::String),
+                    ("config_id", ColType::String),
+                    ("config", ColType::JsonBinary),
+                ],
+            ),
+            (
+                "conversations",
+                vec![
+                    ("agent_id", ColType::String),
+                    ("title", ColType::StringNull),
+                    ("mode", ColType::StringNull),
+                    ("status", ColType::StringNull),
+                    ("active_run_id", ColType::StringNull),
+                    ("scope", ColType::JsonBinaryNull),
+                    ("metadata", ColType::JsonBinaryNull),
+                    ("state", ColType::JsonBinaryNull),
+                ],
+            ),
+            (
+                "messages",
+                vec![
+                    ("conversation_id", ColType::Integer),
+                    ("role", ColType::String),
+                    ("content", ColType::TextNull),
+                    ("parts", ColType::JsonBinaryNull),
+                    ("provider", ColType::StringNull),
+                    ("model", ColType::StringNull),
+                    ("usage", ColType::JsonBinaryNull),
+                    ("status", ColType::StringNull),
+                    ("run_id", ColType::StringNull),
+                ],
+            ),
+            (
+                "tool_calls",
+                vec![
+                    ("message_id", ColType::Integer),
+                    ("tool_call_id", ColType::String),
+                    ("name", ColType::String),
+                    ("arguments", ColType::JsonBinaryNull),
+                    ("status", ColType::String),
+                    ("result", ColType::JsonBinaryNull),
+                    ("duration_ms", ColType::BigIntegerNull),
+                ],
+            ),
+            (
+                "context_items",
+                vec![
+                    ("conversation_id", ColType::Integer),
+                    ("message_id", ColType::IntegerNull),
+                    ("kind", ColType::String),
+                    ("name", ColType::String),
+                    ("reference", ColType::StringNull),
+                    ("content", ColType::TextNull),
+                    ("metadata", ColType::JsonBinaryNull),
+                ],
+            ),
+            (
+                "artifacts",
+                vec![
+                    ("conversation_id", ColType::Integer),
+                    ("name", ColType::String),
+                    ("kind", ColType::StringNull),
+                    ("content", ColType::TextNull),
+                    ("reference", ColType::StringNull),
+                    ("tags", ColType::JsonBinaryNull),
+                    ("metadata", ColType::JsonBinaryNull),
+                    ("version", ColType::IntegerWithDefault(1)),
+                    ("task_id", ColType::StringNull),
+                ],
+            ),
+            (
+                "memories",
+                vec![
+                    ("scope", ColType::JsonBinaryNull),
+                    ("conversation_id", ColType::IntegerNull),
+                    ("kind", ColType::StringNull),
+                    ("content", ColType::Text),
+                    ("embedding", ColType::JsonBinaryNull),
+                    ("metadata", ColType::JsonBinaryNull),
+                ],
+            ),
+            (
+                "agent_runs",
+                vec![
+                    ("run_id", ColType::StringUniq),
+                    ("conversation_id", ColType::IntegerNull),
+                    ("status", ColType::String),
+                    ("cancel_requested", ColType::BooleanWithDefault(false)),
+                    ("last_seq", ColType::BigIntegerWithDefault(0)),
+                    ("agent_id", ColType::StringNull),
+                    ("scope", ColType::JsonBinaryNull),
+                    ("subject", ColType::StringNull),
+                    ("result", ColType::TextNull),
+                    ("error", ColType::TextNull),
+                    ("interrupt", ColType::JsonBinaryNull),
+                    ("resumed_by", ColType::StringNull),
+                    ("finished_at", ColType::TimestampWithTimeZoneNull),
+                    ("heartbeat_at", ColType::TimestampWithTimeZoneNull),
+                    ("task_id", ColType::StringNull),
+                    ("status_at", ColType::TimestampWithTimeZoneNull),
+                ],
+            ),
+            (
+                "agent_events",
+                vec![
+                    ("run_id", ColType::String),
+                    ("seq", ColType::BigInteger),
+                    ("name", ColType::String),
+                    ("payload", ColType::JsonBinaryNull),
+                ],
+            ),
+        ];
+        for (name, cols) in tables {
+            let mut all = vec![("id", ColType::PkAuto), ("pid", ColType::UuidUniq)];
+            all.extend(cols);
+            create_table(&m, name, &all, &[]).await.expect(name);
+        }
+        let mut registry = AgentRegistry::new();
+        registry.register(Echo);
+        (ctx, Arc::new(registry))
+    }
+
+    pub(crate) async fn conversation(ctx: &AppContext, agent: &str) -> conversations::Model {
+        conversations::ActiveModel {
+            pid: Set(uuid::Uuid::new_v4()),
+            agent_id: Set(agent.to_string()),
+            scope: Set(Some(serde_json::json!({ "organization_id": 42 }))),
+            ..Default::default()
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap()
+    }
+
+    /// Dispatch a run and wait for its task to settle.
+    async fn run_to_settled(
+        ctx: &AppContext,
+        registry: &Arc<AgentRegistry>,
+        conv: &conversations::Model,
+        input: RunAgentInput,
+    ) -> AgentTask {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let args = RunArgs {
+            conversation_pid: conv.pid.to_string(),
+            run_id: run_id.clone(),
+            input,
+            principal: Principal {
+                subject: Some("user-1".to_string()),
+                ..Default::default()
+            },
+        };
+        dispatch_run(ctx, registry, conv.id, args).await.unwrap();
+        for _ in 0..200 {
+            let task = task::get(&ctx.db, &run_id).await.unwrap().unwrap();
+            if task.state.is_settled() {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("run {run_id} did not settle");
+    }
+
+    async fn event_names(ctx: &AppContext, run_id: &str) -> Vec<String> {
+        // The in-memory hub keeps a finished run's buffer for a grace period;
+        // its live tail stays open, so take only what is already there.
+        let stream = run_hub(ctx).subscribe(run_id, 0).await.unwrap();
+        let mut names = Vec::new();
+        let mut stream =
+            stream.take_until(Box::pin(tokio::time::sleep(Duration::from_millis(100))));
+        while let Some(ev) = stream.next().await {
+            names.push(ev.name);
+        }
+        names
+    }
+
+    async fn active_run(ctx: &AppContext, id: i32) -> Option<String> {
+        conversations::Entity::find_by_id(id)
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_run_id
+    }
+
+    #[tokio::test]
+    async fn a_dispatched_run_leaves_a_completed_task() {
+        let (ctx, registry) = agent_app().await;
+        let conv = conversation(&ctx, "echo").await;
+        let task = run_to_settled(&ctx, &registry, &conv, fresh("hello there")).await;
+
+        assert_eq!(task.state, TaskState::Completed);
+        // The stub streams its canned reply in chunks; the task holds what was streamed.
+        assert!(task
+            .result
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("Hello from"));
+        assert_eq!(task.agent.as_deref(), Some("echo"));
+        assert_eq!(task.conversation_id, Some(conv.id));
+        assert_eq!(task.subject.as_deref(), Some("user-1"));
+        assert_eq!(task.scope, conv.scope);
+        assert!(task.finished_at.is_some());
+
+        let names = event_names(&ctx, &task.id).await;
+        assert_eq!(names.first().map(String::as_str), Some("RUN_STARTED"));
+        assert_eq!(names.last().map(String::as_str), Some("RUN_FINISHED"));
+        // `execute` clears the active run just after the task settles.
+        for _ in 0..40 {
+            if active_run(&ctx, conv.id).await.is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("active run was not cleared");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_cannot_start_fails_its_task_and_ends_the_stream() {
+        let (ctx, registry) = agent_app().await;
+        // The conversation names an agent the registry does not have.
+        let conv = conversation(&ctx, "ghost").await;
+        let task = run_to_settled(&ctx, &registry, &conv, fresh("hello")).await;
+
+        assert_eq!(task.state, TaskState::Failed);
+        assert!(task.error.is_some());
+        assert_eq!(event_names(&ctx, &task.id).await, ["RUN_ERROR"]);
+        for _ in 0..40 {
+            if active_run(&ctx, conv.id).await.is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("active run was not cleared");
+    }
+
+    #[tokio::test]
+    async fn an_approval_pauses_the_task_and_the_resume_continues_it() {
+        let (ctx, registry) = agent_app().await;
+        let conv = conversation(&ctx, "echo").await;
+        // A write intent makes the stub call a (built-in) write tool, which
+        // needs approval.
+        let paused = run_to_settled(&ctx, &registry, &conv, fresh("create a note")).await;
+        assert_eq!(paused.state, TaskState::InputRequired);
+        let interrupt = paused.interrupt.clone().expect("pending interrupt");
+        let interrupt_id = interrupt["id"].as_str().unwrap().to_string();
+
+        let resume = RunAgentInput {
+            run_id: None,
+            message: None,
+            resume: vec![ResumeItem {
+                interrupt_id,
+                payload: ResumePayload {
+                    approved: false,
+                    input: None,
+                },
+            }],
+        };
+        let resumed = run_to_settled(&ctx, &registry, &conv, resume).await;
+        assert_eq!(resumed.state, TaskState::Completed);
+
+        let closed = task::get(&ctx.db, &paused.id).await.unwrap().unwrap();
+        assert_eq!(closed.state, TaskState::Completed);
+        assert_eq!(closed.resumed_by.as_deref(), Some(resumed.id.as_str()));
+    }
+
+    fn run_args(conv: &conversations::Model, run_id: &str, message: &str) -> RunArgs {
+        RunArgs {
+            conversation_pid: conv.pid.to_string(),
+            run_id: run_id.to_string(),
+            input: fresh(message),
+            principal: Principal::default(),
+        }
+    }
+
+    fn is_conflict(err: &crate::Error) -> bool {
+        matches!(err, crate::Error::CustomError(code, _) if *code == axum::http::StatusCode::CONFLICT)
+    }
+
+    #[tokio::test]
+    async fn a_conversation_with_a_live_run_refuses_another() {
+        let (ctx, registry) = agent_app().await;
+        let conv = conversation(&ctx, "echo").await;
+        // A run another node is executing right now.
+        let live = NewTask {
+            run_id: "live".into(),
+            conversation_id: Some(conv.id),
+            ..Default::default()
+        };
+        task::submit(&ctx.db, live).await.unwrap();
+        task::claim(&ctx.db, "live").await.unwrap();
+        crate::agui::service::set_active_run(&ctx.db, conv.id, Some("live"))
+            .await
+            .unwrap();
+
+        let err = dispatch_run(&ctx, &registry, conv.id, run_args(&conv, "second", "hi"))
+            .await
+            .unwrap_err();
+        assert!(is_conflict(&err), "{err:?}");
+        // Nothing was opened for the refused run, and the live one is untouched.
+        assert!(task::get(&ctx.db, "second").await.unwrap().is_none());
+        assert_eq!(active_run(&ctx, conv.id).await.as_deref(), Some("live"));
+        // Re-posting the live run's own id does not reset it either.
+        let err = dispatch_run(&ctx, &registry, conv.id, run_args(&conv, "live", "hi"))
+            .await
+            .unwrap_err();
+        assert!(is_conflict(&err));
+        let task = task::get(&ctx.db, "live").await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Working);
+
+        // Its node dies. The conversation is usable again and the dead run is failed.
+        task::tests::silence(&ctx.db, "live", task::LEASE.as_secs() + 5).await;
+        let next = run_to_settled(&ctx, &registry, &conv, fresh("hello again")).await;
+        assert_eq!(next.state, TaskState::Completed);
+        let dead = task::get(&ctx.db, "live").await.unwrap().unwrap();
+        assert_eq!(dead.state, TaskState::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_job_delivered_twice_runs_once() {
+        let (ctx, registry) = agent_app().await;
+        let conv = conversation(&ctx, "echo").await;
+        let args = run_args(&conv, "dup", "hello");
+        let new = NewTask {
+            run_id: "dup".into(),
+            conversation_id: Some(conv.id),
+            ..Default::default()
+        };
+        task::submit(&ctx.db, new).await.unwrap();
+
+        let (a, b) = tokio::join!(
+            execute(&ctx, &registry, &args, Default::default()),
+            execute(&ctx, &registry, &args, Default::default()),
+        );
+        a.unwrap();
+        b.unwrap();
+        // And a late third delivery, after it settled.
+        execute(&ctx, &registry, &args, Default::default())
+            .await
+            .unwrap();
+
+        let task = task::get(&ctx.db, "dup").await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Completed);
+        let rows = messages::Entity::find().all(&ctx.db).await.unwrap();
+        let roles: Vec<&str> = rows.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant"]);
+    }
+
+    #[tokio::test]
+    async fn a_run_cancelled_in_the_queue_never_executes() {
+        let (ctx, registry) = agent_app().await;
+        let conv = conversation(&ctx, "echo").await;
+        let args = run_args(&conv, "queued", "hello");
+        let new = NewTask {
+            run_id: "queued".into(),
+            conversation_id: Some(conv.id),
+            ..Default::default()
+        };
+        task::submit(&ctx.db, new).await.unwrap();
+        run_hub(&ctx).start("queued").await.unwrap();
+        crate::agui::service::set_active_run(&ctx.db, conv.id, Some("queued"))
+            .await
+            .unwrap();
+        assert!(task::request_cancel(&ctx.db, "queued").await.unwrap());
+
+        execute(&ctx, &registry, &args, Default::default())
+            .await
+            .unwrap();
+        let task = task::get(&ctx.db, "queued").await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Canceled);
+        assert_eq!(event_names(&ctx, "queued").await, ["RUN_FINISHED"]);
+        assert_eq!(messages::Entity::find().count(&ctx.db).await.unwrap(), 0);
+        assert_eq!(active_run(&ctx, conv.id).await, None);
     }
 }

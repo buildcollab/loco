@@ -95,6 +95,23 @@ pub struct RunCtx {
     pub model: String,
 }
 
+/// Something an agent can do, as advertised to other agents and clients (e.g.
+/// on an A2A agent card). Purely descriptive: it does not change how the agent
+/// runs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Skill {
+    /// Stable identifier, unique within the agent.
+    pub id: String,
+    /// Human-readable name.
+    pub name: String,
+    /// What the skill does and when to use it.
+    pub description: String,
+    /// Keywords for discovery. At least one.
+    pub tags: Vec<String>,
+    /// Example prompts.
+    pub examples: Vec<String>,
+}
+
 /// Lifecycle callbacks around a run. Every method defaults to a no-op, so
 /// implementors override only what they need.
 ///
@@ -159,6 +176,18 @@ pub trait Agent: Send + Sync {
     /// Human-readable description (surfaced when listing agents).
     fn description(&self) -> &str {
         ""
+    }
+
+    /// The skills this agent advertises. Defaults to a single skill built from
+    /// its [`name`](Agent::name) and [`description`](Agent::description).
+    fn skills(&self) -> Vec<Skill> {
+        vec![Skill {
+            id: self.name().to_string(),
+            name: self.name().to_string(),
+            description: self.description().to_string(),
+            tags: vec![self.name().to_string()],
+            examples: Vec::new(),
+        }]
     }
 
     /// Default model id for this agent (config may override).

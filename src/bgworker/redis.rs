@@ -233,6 +233,7 @@ impl Default for JobRegistry {
 }
 
 fn connect(url: &str) -> Result<RedisPool> {
+    crate::redis_tls::ensure_crypto_provider();
     let client = Client::open(url.to_string())?;
     Ok(client)
 }

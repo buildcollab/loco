@@ -145,9 +145,11 @@ That gives you, under `/api`:
 | `POST /agents/{agent_id}/conversations`      | open a conversation                      |
 | `GET  /conversations/{pid}/messages`         | message history                          |
 | `POST /conversations/{pid}/context`          | attach context to the system prompt      |
-| `POST /conversations/{pid}/run`              | start a run (SSE, resumable)             |
+| `POST /conversations/{pid}/run`              | start a run (SSE, resumable); `409` while one is in progress |
 | `GET  /conversations/{pid}/stream?since=N`   | resume the live stream                   |
 | `POST /conversations/{pid}/cancel`           | stop the active run                      |
+| `GET  /conversations/{pid}/tasks`            | the conversation's runs as [tasks](#tasks-the-state-of-a-run) |
+| `GET  /conversations/{pid}/tasks/{run_id}`   | one run's state and result               |
 
 Start a run by POSTing an AG-UI `RunAgentInput` body:
 
@@ -162,6 +164,11 @@ POST /api/conversations/{pid}/run
 
 The response is an SSE stream of AG-UI events (`TEXT_MESSAGE_CONTENT`,
 `TOOL_CALL_*`, `RUN_FINISHED`, ...).
+
+Inside the framework these are `agui::AgentEvent` values — the run loop's own,
+protocol-neutral event type. Its JSON form is the AG-UI event shape, which is
+what the SSE transport sends and the run hub logs; `AguiEvent` remains as an
+alias. An event read back from the log decodes with `HubEvent::to_event()`.
 
 ## Run hub: resumable & cancellable streams
 
@@ -181,11 +188,263 @@ Two properties fall out of this:
 | `agui.hub` | Backend            | Scope                                                        |
 |------------|--------------------|-------------------------------------------------------------|
 | `in_mem`   | `InMemoryRunHub`   | Single process — a per-run buffer + broadcast. The default. |
-| `redis`    | `DbRunHub`         | Multi-node — events persist to `agent_events`, cancellation rides on `agent_runs`. |
+| `redis`    | `RedisRunHub`      | Multi-node — the event stream lives in Redis, off the database entirely. |
 | `postgres` | `DbRunHub`         | Multi-node — same, over Postgres.                           |
+| `cable`    | `DbRunHub` + cable | Multi-node — same log, with live delivery over the app's cable instead of polling. |
 
 With a DB-backed hub any node can serve a reconnect, because the event log lives
-in the database rather than one process's memory.
+in the database rather than one process's memory. Sequence numbers continue from
+the log, so a run picked up again (a retried worker job, another node) appends
+rather than restarting at 1.
+
+### Keeping the stream off the database: `redis`
+
+A run emits an event for every chunk of text the model streams. With the
+database kinds above that is a row per chunk, plus every open stream reading
+the table. `kind: redis` moves all of that to Redis:
+
+```yaml
+agui:
+  hub:
+    kind: redis
+    uri: "{{ get_env(name='REDIS_URL') }}"   # redis:// or rediss:// (TLS)
+```
+
+Each run's events go to a Redis Stream; a subscriber follows it with a blocking
+read, which is both the replay and the live tail, and a cancel is a key the
+node running the run watches. Streaming a run then does **no** database writes
+or reads. The database keeps what is durable: the task record (a handful of
+writes per run) and the conversation's messages.
+
+What that trades away: the Redis stream is a live buffer, not a record. It
+expires an hour after the run's last event, and if Redis loses it mid-run,
+clients following that run stop receiving events — the run itself still
+completes and its result is still stored. Subscribers and publishers reconnect
+by themselves after a dropped connection or a failover, resuming from the
+sequence number they had.
+
+Without `uri`, the URL of a Redis `cable:` is used; with neither, `redis` falls
+back to the database hub (which is all it was before it had a Redis backend).
+An app can also supply its own `RunHub` by inserting an `Arc<dyn RunHub>` into
+`ctx.shared_store`.
+
+### Live delivery on the database hub: cable or polling
+
+The log is what a subscription *replays* from. How a subscriber learns of *new*
+events depends on the hub kind:
+
+- **`postgres`**: subscribers poll the log every 250 ms and the node running a
+  run checks for a cancel every second. Needs nothing else.
+- **`cable`**: the hub also announces each event, cancel and finish on the
+  app's [cable](@/docs/processing/cable.md) (topic `agui:run:{run_id}`).
+  Subscribers wait for the announcement — which carries the event, so an
+  up-to-date subscriber does not read the log at all — and the node running a
+  run hears a cancel at once.
+
+```yaml
+agui:
+  hub:
+    kind: cable
+cable:
+  kind: Redis
+  uri: "{{ get_env(name='REDIS_URL') }}"
+```
+
+Delivery over the cable is as prompt as the cable itself: immediate on `Redis`,
+but one `polling_interval_ms` on the `Postgres` / `Sqlite` cables, which are
+themselves polled tables. Keep that interval low (it defaults to 100 ms) before
+choosing `kind: cable` — with a cable polled every 2 s, events would arrive 2 s
+late. That is why this is a separate kind and not what `postgres` does.
+
+The cable only has to be fast, not reliable. A subscriber that misses an
+announcement, or gets one out of order, goes back to the log, and re-reads it
+every two seconds regardless. With the `Postgres` cable each event costs one
+extra insert (the announcement row); with `Redis`, one `PUBLISH`.
+
+## Tasks: the state of a run
+
+Every run has a **task record** — a row in `agent_runs` holding which agent ran
+for which conversation, the run's state, and what it settled with:
+
+| State            | Meaning                                                        |
+|------------------|----------------------------------------------------------------|
+| `submitted`      | accepted, not yet picked up (e.g. waiting on the worker queue) |
+| `working`        | the run loop is producing                                      |
+| `input_required` | paused on an interrupt (approval gate / `ask_user`); `interrupt` holds it |
+| `completed`      | finished; `result` holds the assistant text                    |
+| `failed`         | errored; `error` holds the message                             |
+| `canceled`       | stopped by a cancel                                            |
+
+The record is kept in step with the run's events, whichever hub backend and
+execution mode you use. Read it over HTTP (`GET /conversations/{pid}/tasks/{run_id}`)
+or in code:
+
+```rust
+use loco_rs::agui::task::{self, TaskFilter, TaskState};
+
+let t = task::get(&ctx.db, &run_id).await?.ok_or(Error::NotFound)?;
+match t.state {
+    TaskState::Completed => println!("{}", t.result.unwrap_or_default()),
+    TaskState::InputRequired => println!("waiting on {:?}", t.interrupt),
+    TaskState::Failed => println!("failed: {:?}", t.error),
+    _ => {}
+}
+
+// everything still waiting on a person, newest first
+let waiting = task::list(&ctx.db, &TaskFilter {
+    state: Some(TaskState::InputRequired), ..Default::default()
+}, 0, 50).await?;
+```
+
+Answering an interrupt starts a new run. The paused task is then closed as
+`completed`, and its `resumed_by` names the run that continues it.
+
+A run that cannot start at all — its agent is no longer registered, its prompt
+cannot be built — fails its task and emits `RUN_ERROR` like any other failure,
+so a client tailing the stream is not left waiting.
+
+### One run per conversation, one executor per run
+
+Two guards make this safe with several server instances and a worker fleet:
+
+- **A conversation runs one thing at a time.** Starting a run while the
+  conversation already has a live one is refused with `409 Conflict`
+  (`{"error": "run_in_progress"}`); nothing is started. Clients should treat
+  this as "still working" — it can also happen for a moment after a cancel,
+  until the run has actually stopped.
+- **A run is executed once.** The executing node *claims* the run's task with a
+  conditional update that only one caller can win, so a job the queue delivers
+  twice (or retries while the first attempt is alive) does nothing the second
+  time.
+
+The claimant heartbeats every 10 seconds. If its process dies, the heartbeat
+stops; after 60 seconds the run counts as abandoned. A retried job can then
+claim it and run it again, and the conversation accepts a new run (the
+abandoned one is marked `failed`). A run that was submitted but never picked up
+— no worker is consuming the queue — stops holding its conversation after five
+minutes. The constants are `task::LEASE`, `task::HEARTBEAT_EVERY` and
+`task::QUEUED_LEASE`.
+
+### Tasks that span runs
+
+A task that pauses for input and is then answered is continued by a new run.
+Both runs carry the same `task_id` (the first run's id); the task's current run
+is the one whose `resumed_by` is empty. `AgentTask::task_id` is therefore the
+stable handle for "this piece of work", and `id` the handle for one run of it.
+Messages record the `run_id` that wrote them and artifacts the `task_id` that
+produced them. A run id is spent once its run settles: starting a run under a
+settled run's id is refused (`409`, `run_already_settled`).
+
+> **Upgrading an existing app:** the task record adds columns to `agent_runs`.
+> Add a migration before upgrading: nullable `agent_id` (string), `scope`
+> (JSONB), `subject` (string), `result` (text), `error` (text), `interrupt`
+> (JSONB), `resumed_by` (string), `task_id` (string), `finished_at`,
+> `heartbeat_at` and `status_at` (timestamptz); plus nullable `messages.run_id`
+> and `artifacts.task_id` (strings), and — for the A2A interface — an
+> `agent_push_configs` table (`task_id`, `config_id` strings, `config` JSONB).
+> Backfill `task_id = run_id` and `status_at = COALESCE(finished_at,
+> created_at)` on existing runs. New apps get
+> them from `cargo loco generate agent`, along with a unique index on
+> `agent_events (run_id, seq)`.
+
+## A2A: agent-to-agent
+
+With the `a2a` cargo feature, every registered agent is also reachable over the
+[A2A protocol](https://a2a-protocol.org) (v1.0) — by other agents, other
+frameworks, or another deployment of your own app — and a run can call remote
+A2A agents. The protocol types, JSON-RPC and HTTP+JSON bindings, agent-card
+endpoint and push delivery come from the
+[a2a-rs](https://github.com/a2aproject/a2a-rs) crates.
+
+```toml
+loco-rs = { version = "*", features = ["a2a"] }
+```
+
+Mount the interfaces in `after_routes`:
+
+```rust
+use loco_rs::agui::a2a::{self, A2aOptions};
+
+async fn after_routes(router: AxumRouter, ctx: &AppContext) -> Result<AxumRouter> {
+    let opts = A2aOptions::new("https://app.example.com")    // public origin, for the cards
+        .scope(Arc::new(crate::agents::MyScope));            // same ScopeResolver as the controller
+    Ok(router.merge(a2a::router(ctx, Arc::new(crate::agents::registry()), opts)))
+}
+```
+
+For an agent named `support` this serves, under `/a2a/support`:
+
+| Path                            | What                                   |
+|---------------------------------|----------------------------------------|
+| `/.well-known/agent-card.json`  | the agent card (public)                |
+| `/jsonrpc`                      | the JSON-RPC 2.0 binding               |
+| `/message:send`, `/message:stream`, `/tasks`, `/tasks/{id}`, `/tasks/{id}:cancel`, `/tasks/{id}:subscribe`, `/tasks/{id}/pushNotificationConfigs` | the HTTP+JSON binding |
+
+The card is built from the agent: its name, description and
+[`skills()`](#declaring-an-agent) (by default one skill from the name and
+description — override `Agent::skills` to advertise more).
+
+How A2A maps onto what you already have:
+
+| A2A        | Here                                                               |
+|------------|--------------------------------------------------------------------|
+| context    | a conversation (its `pid` is the `contextId`)                      |
+| task       | a [task](#tasks-the-state-of-a-run) and the runs sharing its `task_id` |
+| message    | a run's input; a message to a task waiting on input answers it     |
+| artifact   | the streamed answer (`response`) plus the task's artifacts         |
+
+A message starts an ordinary run, so an A2A task is inline or worker-executed
+per `agui.execution`, runs on one node, outlives the request, and can be
+cancelled. Task state comes from the task record, so `GetTask` and `ListTasks`
+answer correctly from any node; with a DB-backed `agui.hub`, so does
+`SubscribeToTask`.
+
+**Access.** Requests need a bearer JWT (your app's, per `auth.jwt`) unless you
+call `A2aOptions::allow_anonymous()`. The `ScopeResolver` confines a caller to
+their tenant's contexts and tasks; anything outside reads as not found.
+
+**Answering a paused task.** A task in `input-required` carries the agent's
+question as its status message, with the interrupt as a data part. Reply to the
+same `taskId`: for an `ask_user` question the text is the answer; for an
+approval gate send `approve` / `deny`, or a data part `{"approved": true}`.
+An ambiguous reply to an approval gate denies.
+
+**Limits.** A context runs one task at a time — a message that would start a
+second concurrent one gets a task in `rejected`. A working task takes no more
+messages. Inline-bytes
+parts are accepted only as text or JSON (send files and images by URL).
+`auth-required` is never used.
+
+**Push notifications.** A client can register webhooks for a task (in the send
+request's `configuration.taskPushNotificationConfig`, or with the
+`pushNotificationConfigs` operations). They are called by the node that
+*executes* the run — not the one that took the request — so they fire for
+worker-executed runs and keep firing if the web node goes away. A webhook hears
+the task start (a status update) and settle (the task itself, with its answer
+and artifacts); the answer is not pushed chunk by chunk. Each webhook is tried
+once per notification, with a 10-second timeout, and failures are logged.
+Webhook URLs that resolve into private or loopback networks are refused. A
+task's webhooks are deleted when it reaches a terminal state.
+
+### Calling a remote agent
+
+`A2aSubagent` wraps any A2A agent as a [subagent](#building-blocks-for-richer-agents)
+the parent's model can delegate to:
+
+```rust
+use loco_rs::agui::a2a::A2aSubagent;
+
+let mut subagents = SubagentRegistry::default();
+subagents.register(
+    A2aSubagent::connect("https://agents.example.com/a2a/researcher")
+        .await?
+        .with_bearer(token),
+);
+```
+
+It sends the delegated input, waits for the remote task to settle, and returns
+its text. A remote task that fails, is rejected, or stops to ask for input is
+an error to the parent — a delegated task has nobody to answer for it.
 
 ## Durable execution (background workers)
 
@@ -268,20 +527,21 @@ let run = start_run(
 
 `start_run` opens a fresh conversation for the agent, seeds the prompt, and
 dispatches the run — **durably onto the worker queue when `agui.execution=worker`,
-otherwise inline**. It returns the conversation and run ids so you can read the
-result afterward:
+otherwise inline**. It returns the conversation and run ids so you can check on
+the run afterward through its [task](#tasks-the-state-of-a-run):
 
 ```rust
-// later — the agent's reply is the final assistant message
-let messages = messages::Entity::find()
-    .filter(messages::Column::ConversationId.eq(run.conversation_id))
-    .all(&ctx.db).await?;
+// later — has it finished, and with what?
+let t = loco_rs::agui::task::get(&ctx.db, &run.run_id).await?.ok_or(Error::NotFound)?;
+if t.state == loco_rs::agui::TaskState::Completed {
+    let reply = t.result.unwrap_or_default();
+}
 ```
 
 Two idiomatic ways to consume the result:
 
-- **Read the reply** from `messages` once the run finishes (poll, or subscribe
-  to the run's stream with the returned `run_id`).
+- **Poll the task** until it settles and read its `result` (or subscribe to the
+  run's stream with the returned `run_id`).
 - **Produce an artifact** — have the agent call the built-in `create_artifact`
   tool (see [Artifacts](#tool-context-artifacts-tenancy--tokens) below). The
   deliverable persists on the `artifacts` table and is fetchable at

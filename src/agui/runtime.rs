@@ -2,7 +2,7 @@
 //!
 //! [`run_turn`] and [`resume`] drive a streaming agent turn end to end, wiring a
 //! [`Provider`] to an app-supplied [`ConversationStore`] (persistence) and
-//! [`ToolExecutor`] (tool implementations), emitting [`AguiEvent`]s into an
+//! [`ToolExecutor`] (tool implementations), emitting [`AgentEvent`]s into an
 //! [`EventSink`] as it goes.
 //!
 //! The loop is deliberately free of any application concepts (no citation
@@ -45,7 +45,7 @@ use crate::agui::agent::{AgentHooks, NoopHooks, RunCtx};
 use crate::agui::context::ToolContext;
 use crate::agui::guardrail::{BudgetLimiter, Guardrail, NoGuardrail, Unlimited};
 use crate::agui::protocol::{
-    part_text, part_tool_result, part_tool_use, AguiEvent, Interrupt, ResumeItem, RunOutcome,
+    part_text, part_tool_result, part_tool_use, AgentEvent, Interrupt, ResumeItem, RunOutcome,
 };
 use crate::agui::provider::{
     ChatMessage, Provider, ToolCallReq, ToolKind, ToolSpec, TurnOutcome, Usage,
@@ -403,7 +403,7 @@ where
     K: EventSink,
     A: ToolAuthorizer,
 {
-    sink.emit(AguiEvent::RunStarted {
+    sink.emit(AgentEvent::RunStarted {
         thread_id: params.thread_id.clone(),
         run_id: params.run_id.clone(),
     })
@@ -412,7 +412,7 @@ where
     let msg = store
         .begin_assistant_message(&provider.provider_name(), &provider.model_id())
         .await?;
-    sink.emit(AguiEvent::TextMessageStart {
+    sink.emit(AgentEvent::TextMessageStart {
         message_id: msg.id.clone(),
         role: "assistant".to_string(),
     })
@@ -594,12 +594,12 @@ where
         id: pending.message_id.clone(),
     };
 
-    sink.emit(AguiEvent::RunStarted {
+    sink.emit(AgentEvent::RunStarted {
         thread_id: params.thread_id.clone(),
         run_id: params.run_id.clone(),
     })
     .await?;
-    sink.emit(AguiEvent::TextMessageStart {
+    sink.emit(AgentEvent::TextMessageStart {
         message_id: msg.id.clone(),
         role: "assistant".to_string(),
     })
@@ -669,7 +669,7 @@ where
                         Ok(SubagentStep::Interrupted { .. }) => unreachable!(),
                     };
                     store.complete_tool_call(&tref, status, &res, 0).await?;
-                    sink.emit(AguiEvent::ToolCallResult {
+                    sink.emit(AgentEvent::ToolCallResult {
                         message_id: msg.id.clone(),
                         tool_call_id: display_call.id.clone(),
                         content: res.clone(),
@@ -765,7 +765,7 @@ where
                 }
             };
             parts.push(part_tool_use(&call.id, &call.name, &call.arguments));
-            sink.emit(AguiEvent::ToolCallResult {
+            sink.emit(AgentEvent::ToolCallResult {
                 message_id: msg.id.clone(),
                 tool_call_id: call.id.clone(),
                 content: result.clone(),
@@ -806,7 +806,7 @@ where
                 .await?;
             parts.push(part_tool_use(&call.id, &call.name, &call.arguments));
             parts.push(part_tool_result(&call.id, "denied", &denied));
-            sink.emit(AguiEvent::ToolCallResult {
+            sink.emit(AgentEvent::ToolCallResult {
                 message_id: msg.id.clone(),
                 tool_call_id: call.id.clone(),
                 content: denied,
@@ -850,7 +850,7 @@ where
         // The interrupt path already finalized the message + status.
         Ok(LoopResult::Interrupted) => Ok(()),
         Ok(LoopResult::Completed) => {
-            sink.emit(AguiEvent::TextMessageEnd {
+            sink.emit(AgentEvent::TextMessageEnd {
                 message_id: msg.id.clone(),
             })
             .await?;
@@ -863,7 +863,7 @@ where
                 )
                 .await?;
             store.set_conversation_status("idle").await?;
-            sink.emit(AguiEvent::RunFinished {
+            sink.emit(AgentEvent::RunFinished {
                 thread_id: params.thread_id.clone(),
                 run_id: params.run_id.clone(),
                 outcome: RunOutcome::Success,
@@ -878,7 +878,7 @@ where
         Ok(LoopResult::Cancelled) => {
             info!(target: "loco_rs::agui", run_id = %params.run_id, "agent run cancelled");
             let _ = sink
-                .emit(AguiEvent::TextMessageEnd {
+                .emit(AgentEvent::TextMessageEnd {
                     message_id: msg.id.clone(),
                 })
                 .await;
@@ -891,7 +891,7 @@ where
                 )
                 .await?;
             store.set_conversation_status("idle").await?;
-            sink.emit(AguiEvent::RunFinished {
+            sink.emit(AgentEvent::RunFinished {
                 thread_id: params.thread_id.clone(),
                 run_id: params.run_id.clone(),
                 outcome: RunOutcome::Cancelled,
@@ -906,7 +906,7 @@ where
             params.hooks.on_error(ctx, &e).await;
             // Best-effort teardown; ignore secondary errors.
             let _ = sink
-                .emit(AguiEvent::RunError {
+                .emit(AgentEvent::RunError {
                     message: e.to_string(),
                     code: None,
                 })
@@ -1044,7 +1044,7 @@ where
                             store
                                 .complete_tool_call(&tref, "denied", &denied, 0)
                                 .await?;
-                            sink.emit(AguiEvent::ToolCallResult {
+                            sink.emit(AgentEvent::ToolCallResult {
                                 message_id: msg.id.clone(),
                                 tool_call_id: call.id.clone(),
                                 content: denied.clone(),
@@ -1076,7 +1076,7 @@ where
                         );
                         store.record_tool_call(msg, call, "pending").await?;
                         parts.push(part_tool_use(&call.id, &call.name, &call.arguments));
-                        sink.emit(AguiEvent::RunFinished {
+                        sink.emit(AgentEvent::RunFinished {
                             thread_id: params.thread_id.clone(),
                             run_id: params.run_id.clone(),
                             outcome: RunOutcome::Interrupt,
@@ -1160,18 +1160,18 @@ where
                     // `before_tool` fires only after authorization allowed it.
                     params.hooks.before_tool(ctx, call).await?;
                     let tref = store.record_tool_call(msg, call, "pending").await?;
-                    sink.emit(AguiEvent::ToolCallStart {
+                    sink.emit(AgentEvent::ToolCallStart {
                         tool_call_id: call.id.clone(),
                         tool_call_name: call.name.clone(),
                         parent_message_id: msg.id.clone(),
                     })
                     .await?;
-                    sink.emit(AguiEvent::ToolCallArgs {
+                    sink.emit(AgentEvent::ToolCallArgs {
                         tool_call_id: call.id.clone(),
                         delta: call.arguments.to_string(),
                     })
                     .await?;
-                    sink.emit(AguiEvent::ToolCallEnd {
+                    sink.emit(AgentEvent::ToolCallEnd {
                         tool_call_id: call.id.clone(),
                     })
                     .await?;
@@ -1186,7 +1186,7 @@ where
                     )
                     .await?;
                     params.hooks.after_tool(ctx, call, &result).await?;
-                    sink.emit(AguiEvent::ToolCallResult {
+                    sink.emit(AgentEvent::ToolCallResult {
                         message_id: msg.id.clone(),
                         tool_call_id: call.id.clone(),
                         content: result.clone(),
@@ -1328,18 +1328,18 @@ async fn emit_tool_call_frames<K: EventSink>(
     msg_id: &str,
     call: &ToolCallReq,
 ) -> Result<()> {
-    sink.emit(AguiEvent::ToolCallStart {
+    sink.emit(AgentEvent::ToolCallStart {
         tool_call_id: call.id.clone(),
         tool_call_name: call.name.clone(),
         parent_message_id: msg_id.to_string(),
     })
     .await?;
-    sink.emit(AguiEvent::ToolCallArgs {
+    sink.emit(AgentEvent::ToolCallArgs {
         tool_call_id: call.id.clone(),
         delta: call.arguments.to_string(),
     })
     .await?;
-    sink.emit(AguiEvent::ToolCallEnd {
+    sink.emit(AgentEvent::ToolCallEnd {
         tool_call_id: call.id.clone(),
     })
     .await
@@ -1372,7 +1372,7 @@ where
         )
         .await?;
     store.complete_tool_call(&tref, status, result, 0).await?;
-    sink.emit(AguiEvent::ToolCallResult {
+    sink.emit(AgentEvent::ToolCallResult {
         message_id: msg_id.to_string(),
         tool_call_id: call.id.clone(),
         content: result.clone(),
@@ -1418,7 +1418,7 @@ where
         .record_tool_call(msg, &pending_call, "pending")
         .await?;
     parts.push(part_tool_use(&call.id, &call.name, &call.arguments));
-    sink.emit(AguiEvent::RunFinished {
+    sink.emit(AgentEvent::RunFinished {
         thread_id: params.thread_id.clone(),
         run_id: params.run_id.clone(),
         outcome: RunOutcome::Interrupt,
@@ -1483,7 +1483,7 @@ where
                             .expect("streamed text mutex")
                             .push_str(&text);
                     }
-                    sink.emit(AguiEvent::TextMessageContent {
+                    sink.emit(AgentEvent::TextMessageContent {
                         message_id: msg_id.to_string(),
                         delta: text,
                     })
@@ -1492,7 +1492,7 @@ where
                 // The model's reasoning streams as a distinct THINKING event so
                 // the UI can show the plan/work without it entering the answer.
                 AgentDelta::ReasoningDelta(text) => {
-                    sink.emit(AguiEvent::ThinkingContent {
+                    sink.emit(AgentEvent::ThinkingContent {
                         message_id: msg_id.to_string(),
                         delta: text,
                     })
@@ -1535,7 +1535,7 @@ mod tests {
 
     #[derive(Default)]
     struct SinkState {
-        events: Vec<AguiEvent>,
+        events: Vec<AgentEvent>,
     }
 
     #[derive(Clone, Default)]
@@ -1551,14 +1551,14 @@ mod tests {
                 .map(|e| e.event_name().to_string())
                 .collect()
         }
-        fn events(&self) -> Vec<AguiEvent> {
+        fn events(&self) -> Vec<AgentEvent> {
             self.0.lock().unwrap().events.clone()
         }
     }
 
     #[async_trait::async_trait]
     impl EventSink for VecSink {
-        async fn emit(&self, ev: AguiEvent) -> Result<()> {
+        async fn emit(&self, ev: AgentEvent) -> Result<()> {
             self.0.lock().unwrap().events.push(ev);
             Ok(())
         }
@@ -1890,7 +1890,7 @@ mod tests {
 
         assert_eq!(store.status(), "idle");
         match sink.events().into_iter().last().unwrap() {
-            AguiEvent::RunFinished { outcome, .. } => {
+            AgentEvent::RunFinished { outcome, .. } => {
                 assert!(matches!(outcome, RunOutcome::Cancelled));
             }
             other => panic!("expected RUN_FINISHED, got {other:?}"),
@@ -1950,7 +1950,7 @@ mod tests {
         assert_eq!(names.last().unwrap(), "RUN_FINISHED");
         // Success (not interrupt).
         match sink.events().last().unwrap() {
-            AguiEvent::RunFinished { outcome, .. } => {
+            AgentEvent::RunFinished { outcome, .. } => {
                 assert!(matches!(outcome, RunOutcome::Success));
             }
             _ => panic!("expected RunFinished"),
@@ -1977,7 +1977,7 @@ mod tests {
 
         // Ends in an interrupt.
         match sink.events().last().unwrap() {
-            AguiEvent::RunFinished {
+            AgentEvent::RunFinished {
                 outcome, interrupt, ..
             } => {
                 assert!(matches!(outcome, RunOutcome::Interrupt));
@@ -2034,7 +2034,7 @@ mod tests {
         assert!(names.contains(&"TOOL_CALL_RESULT".to_string()));
         assert_eq!(names.last().unwrap(), "RUN_FINISHED");
         match resume_sink.events().last().unwrap() {
-            AguiEvent::RunFinished { outcome, .. } => {
+            AgentEvent::RunFinished { outcome, .. } => {
                 assert!(matches!(outcome, RunOutcome::Success));
             }
             _ => panic!("expected RunFinished"),
@@ -2119,7 +2119,7 @@ mod tests {
         assert!(names.contains(&"TOOL_CALL_RESULT".to_string()));
         // The run still completes successfully (deny is not an interrupt).
         match sink.events().last().unwrap() {
-            AguiEvent::RunFinished { outcome, .. } => {
+            AgentEvent::RunFinished { outcome, .. } => {
                 assert!(matches!(outcome, RunOutcome::Success));
             }
             _ => panic!("expected RunFinished"),
@@ -2131,7 +2131,7 @@ mod tests {
         );
         // The emitted result carries the denial marker + reason.
         let denied_content = sink.events().into_iter().find_map(|e| match e {
-            AguiEvent::ToolCallResult { content, .. } => Some(content),
+            AgentEvent::ToolCallResult { content, .. } => Some(content),
             _ => None,
         });
         let content = denied_content.expect("a TOOL_CALL_RESULT");
@@ -2159,7 +2159,7 @@ mod tests {
         .unwrap();
 
         match sink.events().last().unwrap() {
-            AguiEvent::RunFinished {
+            AgentEvent::RunFinished {
                 outcome, interrupt, ..
             } => {
                 assert!(matches!(outcome, RunOutcome::Interrupt));
@@ -2276,7 +2276,7 @@ mod tests {
         .unwrap();
 
         match sink.events().last().unwrap() {
-            AguiEvent::RunFinished {
+            AgentEvent::RunFinished {
                 outcome, interrupt, ..
             } => {
                 assert!(matches!(outcome, RunOutcome::Interrupt));
@@ -2315,7 +2315,7 @@ mod tests {
         let names = resume_sink.names();
         assert!(names.contains(&"TOOL_CALL_RESULT".to_string()));
         match resume_sink.events().last().unwrap() {
-            AguiEvent::RunFinished { outcome, .. } => {
+            AgentEvent::RunFinished { outcome, .. } => {
                 assert!(matches!(outcome, RunOutcome::Success));
             }
             _ => panic!("expected success after resume"),
@@ -2370,7 +2370,7 @@ mod tests {
         .unwrap();
 
         match resume_sink.events().last().unwrap() {
-            AguiEvent::RunFinished { outcome, .. } => {
+            AgentEvent::RunFinished { outcome, .. } => {
                 assert!(matches!(outcome, RunOutcome::Success));
             }
             _ => panic!("expected success after denied resume"),
@@ -2421,7 +2421,7 @@ mod tests {
 
         // The run finished successfully despite the panicking tool.
         match sink.events().last().unwrap() {
-            AguiEvent::RunFinished { outcome, .. } => {
+            AgentEvent::RunFinished { outcome, .. } => {
                 assert!(matches!(outcome, RunOutcome::Success));
             }
             _ => panic!("expected a successful RunFinished"),
@@ -2431,7 +2431,7 @@ mod tests {
             .events()
             .into_iter()
             .find_map(|e| match e {
-                AguiEvent::ToolCallResult { content, .. } => Some(content),
+                AgentEvent::ToolCallResult { content, .. } => Some(content),
                 _ => None,
             })
             .expect("a TOOL_CALL_RESULT");
@@ -2473,7 +2473,7 @@ mod tests {
 
         // The slow tool was aborted at the deadline; the run still finished.
         match sink.events().last().unwrap() {
-            AguiEvent::RunFinished { outcome, .. } => {
+            AgentEvent::RunFinished { outcome, .. } => {
                 assert!(matches!(outcome, RunOutcome::Success));
             }
             _ => panic!("expected a successful RunFinished"),
@@ -2482,7 +2482,7 @@ mod tests {
             .events()
             .into_iter()
             .find_map(|e| match e {
-                AguiEvent::ToolCallResult { content, .. } => Some(content),
+                AgentEvent::ToolCallResult { content, .. } => Some(content),
                 _ => None,
             })
             .expect("a TOOL_CALL_RESULT");

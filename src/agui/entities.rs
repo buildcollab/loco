@@ -10,7 +10,8 @@
 //! The shapes mirror the generated `agent` migration exactly. Rows carry the
 //! framework-managed `created_at` / `updated_at` timestamp columns in the
 //! database; they are intentionally omitted here because the run-loop never
-//! reads them and the database supplies their defaults on insert.
+//! reads them and the database supplies their defaults on insert (the one
+//! exception is `agent_runs.created_at`, which the task record exposes).
 
 #![allow(clippy::doc_markdown)]
 
@@ -73,6 +74,9 @@ pub mod messages {
         #[sea_orm(column_type = "JsonBinary", nullable)]
         pub usage: Option<Json>,
         pub status: Option<String>,
+        /// The run that wrote this message (`NULL` for rows from before runs
+        /// were recorded on messages).
+        pub run_id: Option<String>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -140,7 +144,8 @@ pub mod context_items {
 }
 
 pub mod agent_runs {
-    //! Run registry for the multi-node run hub: one row per run.
+    //! One row per run — the run's **task record** (see
+    //! [`task`](crate::agui::task)) and the multi-node run hub's registry.
     use sea_orm::entity::prelude::*;
 
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, serde::Serialize)]
@@ -152,11 +157,44 @@ pub mod agent_runs {
         pub pid: Uuid,
         pub run_id: String,
         pub conversation_id: Option<i32>,
+        /// The task state, in its stored form (see
+        /// [`TaskState`](crate::agui::task::TaskState)).
         pub status: String,
         /// Cross-node cancel flag; the owning node polls it and flips its token.
         pub cancel_requested: bool,
-        /// Newest published event sequence number.
+        /// Newest published event sequence number (written when the run's
+        /// stream is finished).
         pub last_seq: i64,
+        /// The agent's registry name.
+        pub agent_id: Option<String>,
+        /// Tenancy value copied from the conversation when the run was submitted.
+        #[sea_orm(column_type = "JsonBinary", nullable)]
+        pub scope: Option<Json>,
+        /// The principal subject that started the run, if authenticated.
+        pub subject: Option<String>,
+        /// The assistant text the run produced.
+        #[sea_orm(column_type = "Text", nullable)]
+        pub result: Option<String>,
+        /// The failure message when the run errored.
+        #[sea_orm(column_type = "Text", nullable)]
+        pub error: Option<String>,
+        /// The pending interrupt while the run awaits input.
+        #[sea_orm(column_type = "JsonBinary", nullable)]
+        pub interrupt: Option<Json>,
+        /// The run that continued this one after its interrupt was answered.
+        pub resumed_by: Option<String>,
+        /// When the run reached a terminal state.
+        pub finished_at: Option<DateTimeWithTimeZone>,
+        /// Last sign of life from the node executing the run; `NULL` until a
+        /// node claims it.
+        pub heartbeat_at: Option<DateTimeWithTimeZone>,
+        /// The task this run is a segment of: its own `run_id`, or — for a run
+        /// that answers an interrupt — the task of the run it continues.
+        pub task_id: Option<String>,
+        /// When `status` last changed.
+        pub status_at: Option<DateTimeWithTimeZone>,
+        /// When the run was submitted.
+        pub created_at: DateTimeWithTimeZone,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -246,6 +284,36 @@ pub mod artifacts {
         #[sea_orm(column_type = "JsonBinary", nullable)]
         pub metadata: Option<Json>,
         pub version: i32,
+        /// The task whose run produced this artifact, if any.
+        pub task_id: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod agent_push_configs {
+    //! Push-notification (webhook) configurations registered for a task
+    //! through the A2A interface.
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, serde::Serialize)]
+    #[sea_orm(table_name = "agent_push_configs")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        #[sea_orm(unique)]
+        pub pid: Uuid,
+        pub task_id: String,
+        /// The configuration's id, unique within its task.
+        pub config_id: String,
+        /// The A2A `TaskPushNotificationConfig`, as JSON. Holds the webhook
+        /// credentials: never serialize this row to a client.
+        #[sea_orm(column_type = "JsonBinary")]
+        #[serde(skip)]
+        pub config: Json,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

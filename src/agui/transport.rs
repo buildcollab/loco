@@ -1,6 +1,6 @@
 //! # SSE transport + event sink
 //!
-//! Bridges [`AguiEvent`]s to an axum SSE response. The run-loop writes events
+//! Bridges [`AgentEvent`]s to an axum SSE response. The run-loop writes events
 //! into an [`EventSink`]; for HTTP delivery that sink is an [`MpscSink`] whose
 //! receiver end is turned into an SSE body by [`sse_response`].
 //!
@@ -26,7 +26,7 @@ use futures_util::{Stream, StreamExt};
 use tokio::sync::mpsc;
 
 use crate::agui::hub::{HubEvent, HubEventStream};
-use crate::agui::protocol::AguiEvent;
+use crate::agui::protocol::AgentEvent;
 use crate::{Error, Result};
 
 /// A sink the run-loop emits protocol events into. Implementations decide where
@@ -38,14 +38,14 @@ pub trait EventSink: Send + Sync {
     /// # Errors
     /// Returns an error when the destination is gone (e.g. the SSE client
     /// disconnected) — this doubles as the run-loop's abort signal.
-    async fn emit(&self, ev: AguiEvent) -> Result<()>;
+    async fn emit(&self, ev: AgentEvent) -> Result<()>;
 }
 
 /// Forwarding impl so `Box<dyn EventSink>` is itself a `Sized` [`EventSink`] —
 /// useful for holding an erased sink (e.g. a subagent's DB-logging sink).
 #[async_trait::async_trait]
 impl<T: ?Sized + EventSink> EventSink for Box<T> {
-    async fn emit(&self, ev: AguiEvent) -> Result<()> {
+    async fn emit(&self, ev: AgentEvent) -> Result<()> {
         (**self).emit(ev).await
     }
 }
@@ -54,17 +54,17 @@ impl<T: ?Sized + EventSink> EventSink for Box<T> {
 /// subagent handed an erased sink can pass it to `run_turn`).
 #[async_trait::async_trait]
 impl<T: ?Sized + EventSink> EventSink for &T {
-    async fn emit(&self, ev: AguiEvent) -> Result<()> {
+    async fn emit(&self, ev: AgentEvent) -> Result<()> {
         (**self).emit(ev).await
     }
 }
 
 /// An [`EventSink`] backed by an mpsc channel — the SSE path.
-pub struct MpscSink(pub mpsc::Sender<AguiEvent>);
+pub struct MpscSink(pub mpsc::Sender<AgentEvent>);
 
 #[async_trait::async_trait]
 impl EventSink for MpscSink {
-    async fn emit(&self, ev: AguiEvent) -> Result<()> {
+    async fn emit(&self, ev: AgentEvent) -> Result<()> {
         self.0
             .send(ev)
             .await
@@ -78,30 +78,30 @@ pub struct NullSink;
 
 #[async_trait::async_trait]
 impl EventSink for NullSink {
-    async fn emit(&self, _ev: AguiEvent) -> Result<()> {
+    async fn emit(&self, _ev: AgentEvent) -> Result<()> {
         Ok(())
     }
 }
 
-/// Serialize one [`AguiEvent`] into an SSE [`Event`] (named by
-/// [`AguiEvent::event_name`], JSON body). Exposed for testing the mapping.
+/// Serialize one [`AgentEvent`] into an SSE [`Event`] (named by
+/// [`AgentEvent::event_name`], JSON body). Exposed for testing the mapping.
 ///
 /// # Panics
 /// Panics only if the event fails to serialize to JSON, which cannot happen for
 /// the protocol's own types.
-pub fn event_to_sse(ev: &AguiEvent) -> Event {
+pub fn event_to_sse(ev: &AgentEvent) -> Event {
     Event::default()
         .event(ev.event_name())
         .json_data(ev)
-        .expect("AguiEvent serializes to JSON")
+        .expect("AgentEvent serializes to JSON")
 }
 
 /// Build an SSE response body from a receiver of protocol events.
 ///
-/// Each [`AguiEvent`] becomes an SSE `event:`/`data:` frame; keep-alive comments
+/// Each [`AgentEvent`] becomes an SSE `event:`/`data:` frame; keep-alive comments
 /// are sent on idle.
 pub fn sse_response(
-    rx: mpsc::Receiver<AguiEvent>,
+    rx: mpsc::Receiver<AgentEvent>,
 ) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|ev| (Ok(event_to_sse(&ev)), rx))
@@ -146,7 +146,7 @@ where
     F: FnOnce(MpscSink) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel::<AguiEvent>(buffer.max(1));
+    let (tx, rx) = mpsc::channel::<AgentEvent>(buffer.max(1));
     tokio::spawn(async move {
         let sink = MpscSink(tx);
         f(sink).await;
@@ -158,11 +158,11 @@ where
 #[cfg(all(test, feature = "agui"))]
 mod tests {
     use super::*;
-    use crate::agui::protocol::{AguiEvent, RunOutcome};
+    use crate::agui::protocol::{AgentEvent, RunOutcome};
 
     #[test]
     fn maps_event_name_and_json_body() {
-        let ev = AguiEvent::TextMessageContent {
+        let ev = AgentEvent::TextMessageContent {
             message_id: "m1".into(),
             delta: "hi".into(),
         };
@@ -179,11 +179,11 @@ mod tests {
 
     #[tokio::test]
     async fn mpsc_sink_reports_closed_channel() {
-        let (tx, rx) = mpsc::channel::<AguiEvent>(4);
+        let (tx, rx) = mpsc::channel::<AgentEvent>(4);
         let sink = MpscSink(tx);
         drop(rx);
         let err = sink
-            .emit(AguiEvent::RunFinished {
+            .emit(AgentEvent::RunFinished {
                 thread_id: "t".into(),
                 run_id: "r".into(),
                 outcome: RunOutcome::Success,
@@ -196,7 +196,7 @@ mod tests {
     #[tokio::test]
     async fn null_sink_is_ok() {
         assert!(NullSink
-            .emit(AguiEvent::RunError {
+            .emit(AgentEvent::RunError {
                 message: "x".into(),
                 code: None
             })

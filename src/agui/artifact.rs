@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agui::context::{ArtifactStore, NewArtifact, ToolContext};
-use crate::agui::protocol::AguiEvent;
+use crate::agui::protocol::AgentEvent;
 use crate::agui::provider::{ToolKind, ToolSpec};
 use crate::agui::tool::{Tool, Tools};
 use crate::{Error, Result};
@@ -45,7 +45,7 @@ fn store(ctx: &ToolContext) -> Result<std::sync::Arc<dyn ArtifactStore>> {
 async fn emit_change(ctx: &ToolContext, action: &str, artifact: &Value) {
     if let Some(sink) = ctx.sink() {
         let _ = sink
-            .emit(AguiEvent::Custom {
+            .emit(AgentEvent::Custom {
                 name: "artifact".to_string(),
                 value: json!({ "action": action, "artifact": artifact }),
             })
@@ -354,11 +354,11 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct CollectSink(Mutex<Vec<AguiEvent>>);
+    struct CollectSink(Mutex<Vec<AgentEvent>>);
 
     #[async_trait]
     impl EventSink for CollectSink {
-        async fn emit(&self, ev: AguiEvent) -> Result<()> {
+        async fn emit(&self, ev: AgentEvent) -> Result<()> {
             self.0.lock().unwrap().push(ev);
             Ok(())
         }
@@ -418,7 +418,7 @@ mod tests {
         let evs = sink.0.lock().unwrap();
         let artifact_events = evs
             .iter()
-            .filter(|e| matches!(e, AguiEvent::Custom { name, .. } if name == "artifact"))
+            .filter(|e| matches!(e, AgentEvent::Custom { name, .. } if name == "artifact"))
             .count();
         assert_eq!(artifact_events, 2);
     }

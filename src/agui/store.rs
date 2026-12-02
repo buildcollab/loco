@@ -32,6 +32,8 @@ pub struct DbStore {
     pub db: DatabaseConnection,
     /// The conversation this store reads and writes.
     pub conversation_id: i32,
+    /// The run whose messages this store writes; stamped on each new message.
+    pub run_id: Option<String>,
 }
 
 /// Is `m` the current turn's not-yet-written assistant placeholder?
@@ -57,7 +59,16 @@ impl DbStore {
         Self {
             db,
             conversation_id,
+            run_id: None,
         }
+    }
+
+    /// Record `run_id` on the messages this store writes, so a run's messages
+    /// can be told apart within the conversation.
+    #[must_use]
+    pub fn with_run(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = Some(run_id.into());
+        self
     }
 
     async fn find_message(&self, pid: &str) -> Result<messages::Model> {
@@ -101,6 +112,7 @@ impl ConversationStore for DbStore {
             role: Set("user".to_string()),
             content: Set(Some(text.to_string())),
             status: Set(Some("complete".to_string())),
+            run_id: Set(self.run_id.clone()),
             ..Default::default()
         };
         item.insert(&self.db).await?;
@@ -118,6 +130,7 @@ impl ConversationStore for DbStore {
             provider: Set(Some(provider.to_string())),
             model: Set(Some(model.to_string())),
             status: Set(Some("streaming".to_string())),
+            run_id: Set(self.run_id.clone()),
             ..Default::default()
         };
         item.insert(&self.db).await?;
@@ -230,6 +243,8 @@ pub struct DbArtifactStore {
     pub db: DatabaseConnection,
     /// The conversation these artifacts belong to.
     pub conversation_id: i32,
+    /// The task whose run is producing artifacts; stamped on each new one.
+    pub task_id: Option<String>,
 }
 
 impl DbArtifactStore {
@@ -239,7 +254,16 @@ impl DbArtifactStore {
         Self {
             db,
             conversation_id,
+            task_id: None,
         }
+    }
+
+    /// Record `task_id` on the artifacts this store creates, so a task's
+    /// outputs can be listed.
+    #[must_use]
+    pub fn with_task(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
+        self
     }
 
     async fn find(&self, pid: &str) -> Result<Option<artifacts::Model>> {
@@ -291,6 +315,7 @@ impl ArtifactStore for DbArtifactStore {
             tags: Set(Some(json!(new.tags))),
             metadata: Set(new.metadata),
             version: Set(1),
+            task_id: Set(self.task_id.clone()),
             ..Default::default()
         };
         Ok(to_artifact(item.insert(&self.db).await?))
@@ -551,6 +576,7 @@ mod tests {
             model: None,
             usage: None,
             status: status.map(str::to_string),
+            run_id: None,
         }
     }
 

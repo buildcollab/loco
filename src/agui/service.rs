@@ -6,6 +6,7 @@
 //! These are **library** helpers so an app only writes agent-specific prompts,
 //! not the plumbing that feeds them.
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, IntoActiveModel,
     QueryFilter, Set,
@@ -160,6 +161,48 @@ pub async fn set_active_run(
         am.active_run_id = Set(run_id.map(String::from));
         am.update(db).await?;
     }
+    Ok(())
+}
+
+/// Take a conversation's active-run slot for `run_id`, atomically: succeeds
+/// only if the slot still holds `expected` (`None` = empty). Returns whether
+/// this caller got it.
+///
+/// # Errors
+/// Propagates DB errors.
+pub async fn acquire_active_run(
+    db: &DatabaseConnection,
+    conversation_id: i32,
+    expected: Option<&str>,
+    run_id: &str,
+) -> Result<bool> {
+    let slot = match expected {
+        Some(current) => conversations::Column::ActiveRunId.eq(current),
+        None => conversations::Column::ActiveRunId.is_null(),
+    };
+    let res = conversations::Entity::update_many()
+        .col_expr(conversations::Column::ActiveRunId, Expr::value(run_id))
+        .filter(conversations::Column::Id.eq(conversation_id))
+        .filter(slot)
+        .exec(db)
+        .await?;
+    Ok(res.rows_affected > 0)
+}
+
+/// Clear the active-run slot of whichever conversation still points at
+/// `run_id`. A run that has since been superseded clears nothing.
+///
+/// # Errors
+/// Propagates DB errors.
+pub async fn release_active_run(db: &DatabaseConnection, run_id: &str) -> Result<()> {
+    conversations::Entity::update_many()
+        .col_expr(
+            conversations::Column::ActiveRunId,
+            Expr::value(None::<String>),
+        )
+        .filter(conversations::Column::ActiveRunId.eq(run_id))
+        .exec(db)
+        .await?;
     Ok(())
 }
 
