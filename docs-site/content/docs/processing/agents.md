@@ -188,7 +188,7 @@ Two properties fall out of this:
 | `agui.hub` | Backend            | Scope                                                        |
 |------------|--------------------|-------------------------------------------------------------|
 | `in_mem`   | `InMemoryRunHub`   | Single process — a per-run buffer + broadcast. The default. |
-| `redis`    | `DbRunHub`         | Multi-node — events persist to `agent_events`, cancellation rides on `agent_runs`. |
+| `redis`    | `RedisRunHub`      | Multi-node — the event stream lives in Redis, off the database entirely. |
 | `postgres` | `DbRunHub`         | Multi-node — same, over Postgres.                           |
 | `cable`    | `DbRunHub` + cable | Multi-node — same log, with live delivery over the app's cable instead of polling. |
 
@@ -197,13 +197,44 @@ in the database rather than one process's memory. Sequence numbers continue from
 the log, so a run picked up again (a retried worker job, another node) appends
 rather than restarting at 1.
 
-### Live delivery: cable or polling
+### Keeping the stream off the database: `redis`
+
+A run emits an event for every chunk of text the model streams. With the
+database kinds above that is a row per chunk, plus every open stream reading
+the table. `kind: redis` moves all of that to Redis:
+
+```yaml
+agui:
+  hub:
+    kind: redis
+    uri: "{{ get_env(name='REDIS_URL') }}"   # redis:// or rediss:// (TLS)
+```
+
+Each run's events go to a Redis Stream; a subscriber follows it with a blocking
+read, which is both the replay and the live tail, and a cancel is a key the
+node running the run watches. Streaming a run then does **no** database writes
+or reads. The database keeps what is durable: the task record (a handful of
+writes per run) and the conversation's messages.
+
+What that trades away: the Redis stream is a live buffer, not a record. It
+expires an hour after the run's last event, and if Redis loses it mid-run,
+clients following that run stop receiving events — the run itself still
+completes and its result is still stored. Subscribers and publishers reconnect
+by themselves after a dropped connection or a failover, resuming from the
+sequence number they had.
+
+Without `uri`, the URL of a Redis `cable:` is used; with neither, `redis` falls
+back to the database hub (which is all it was before it had a Redis backend).
+An app can also supply its own `RunHub` by inserting an `Arc<dyn RunHub>` into
+`ctx.shared_store`.
+
+### Live delivery on the database hub: cable or polling
 
 The log is what a subscription *replays* from. How a subscriber learns of *new*
 events depends on the hub kind:
 
-- **`postgres` / `redis`**: subscribers poll the log every 250 ms and the node
-  running a run checks for a cancel every second. Needs nothing else.
+- **`postgres`**: subscribers poll the log every 250 ms and the node running a
+  run checks for a cancel every second. Needs nothing else.
 - **`cable`**: the hub also announces each event, cancel and finish on the
   app's [cable](@/docs/processing/cable.md) (topic `agui:run:{run_id}`).
   Subscribers wait for the announcement — which carries the event, so an

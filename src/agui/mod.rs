@@ -89,6 +89,11 @@ pub mod eval;
 pub mod event;
 pub mod guardrail;
 pub mod hub;
+#[cfg(all(
+    feature = "with-db",
+    any(feature = "cable_redis", feature = "bg_redis")
+))]
+pub mod hub_redis;
 pub mod interact;
 pub mod memory;
 pub mod protocol;

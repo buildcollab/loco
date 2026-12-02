@@ -42,6 +42,8 @@ pub mod hash;
 pub mod logger;
 pub mod mailer;
 pub mod metrics;
+#[cfg(any(feature = "cable_redis", feature = "bg_redis"))]
+pub mod redis_tls;
 pub mod scheduler;
 pub mod server_info;
 pub mod task;

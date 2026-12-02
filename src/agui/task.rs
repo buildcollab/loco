@@ -593,6 +593,36 @@ pub async fn reject(db: &DatabaseConnection, run_id: &str, reason: &str) -> Resu
     Ok(())
 }
 
+/// Close a run whose driver never reported an outcome, so nothing keeps
+/// waiting on it: an open run ends completed, one with a cancel pending ends
+/// canceled. A settled run is left as it is. Called by a run hub when a run's
+/// stream is finished.
+///
+/// # Errors
+/// Propagates DB errors.
+pub(crate) async fn close_unsettled(db: &DatabaseConnection, run_id: &str) -> Result<()> {
+    for (from, to) in [
+        (
+            vec![
+                TaskState::Submitted.as_stored(),
+                TaskState::Working.as_stored(),
+            ],
+            TaskState::Completed,
+        ),
+        (vec![CANCELLING], TaskState::Canceled),
+    ] {
+        agent_runs::Entity::update_many()
+            .col_expr(agent_runs::Column::Status, Expr::value(to.as_stored()))
+            .col_expr(agent_runs::Column::StatusAt, stamp())
+            .col_expr(agent_runs::Column::FinishedAt, stamp())
+            .filter(agent_runs::Column::RunId.eq(run_id))
+            .filter(agent_runs::Column::Status.is_in(from))
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Apply a lifecycle event to a run's task. Events that carry no lifecycle
 /// meaning are ignored. `text` is the assistant text produced so far, stored as
 /// the task's `result` when the run settles.

@@ -392,6 +392,12 @@ mod db {
     /// the same backend.
     #[must_use]
     pub fn run_hub(ctx: &AppContext) -> Arc<dyn RunHub> {
+        // An app can supply its own hub: `ctx.shared_store.insert(hub)` with an
+        // `Arc<dyn RunHub>` (in an initializer), and it is used instead of the
+        // configured one.
+        if let Some(hub) = ctx.shared_store.get::<Arc<dyn RunHub>>() {
+            return hub;
+        }
         HUB.get_or_init(|| {
             let kind = ctx
                 .config
@@ -401,7 +407,8 @@ mod db {
                 .unwrap_or_default();
             match kind {
                 HubConfig::InMem => super::in_memory(),
-                HubConfig::Redis | HubConfig::Postgres => Arc::new(DbRunHub::new(ctx.db.clone())),
+                HubConfig::Postgres => Arc::new(DbRunHub::new(ctx.db.clone())),
+                HubConfig::Redis(cfg) => redis_or_db(ctx, cfg.uri.as_deref()),
                 HubConfig::Cable => {
                     if ctx.cable.is_none() {
                         tracing::warn!(
@@ -414,6 +421,34 @@ mod db {
             }
         })
         .clone()
+    }
+
+    /// The Redis hub for `agui.hub.kind: redis`, or the database hub when no
+    /// Redis URL is configured or Redis support is not compiled in.
+    #[allow(unused_variables)]
+    fn redis_or_db(ctx: &AppContext, uri: Option<&str>) -> Arc<dyn RunHub> {
+        #[cfg(any(feature = "cable_redis", feature = "bg_redis"))]
+        {
+            let from_cable = match &ctx.config.cable {
+                Some(crate::config::CableConfig::Redis(cable)) => Some(cable.uri.as_str()),
+                _ => None,
+            };
+            match uri.filter(|u| !u.trim().is_empty()).or(from_cable) {
+                Some(uri) => match crate::agui::hub_redis::redis_hub(ctx.db.clone(), uri) {
+                    Ok(hub) => return hub,
+                    Err(err) => tracing::error!(
+                        target: "loco_rs::agui",
+                        error = %err, "agui.hub.kind=redis: invalid Redis URL; using the database hub"
+                    ),
+                },
+                None => tracing::warn!(
+                    target: "loco_rs::agui",
+                    "agui.hub.kind=redis but no Redis URL (agui.hub.uri, or a Redis cable); \
+                     using the database hub"
+                ),
+            }
+        }
+        Arc::new(DbRunHub::new(ctx.db.clone()))
     }
 
     /// A multi-node [`RunHub`]: events persist to `agent_events` (replayed on
@@ -750,26 +785,8 @@ mod db {
                     .await?;
             }
             // Close a run whose driver never reported an outcome, so its
-            // subscribers stop tailing. A settled run is left as it is.
-            for (from, to) in [
-                (
-                    vec![
-                        TaskState::Submitted.as_stored(),
-                        TaskState::Working.as_stored(),
-                    ],
-                    TaskState::Completed,
-                ),
-                (vec![task::CANCELLING], TaskState::Canceled),
-            ] {
-                agent_runs::Entity::update_many()
-                    .col_expr(agent_runs::Column::Status, Expr::value(to.as_stored()))
-                    .col_expr(agent_runs::Column::StatusAt, Expr::value(task::now()))
-                    .col_expr(agent_runs::Column::FinishedAt, Expr::value(task::now()))
-                    .filter(agent_runs::Column::RunId.eq(run_id))
-                    .filter(agent_runs::Column::Status.is_in(from))
-                    .exec(&self.db)
-                    .await?;
-            }
+            // subscribers stop tailing.
+            task::close_unsettled(&self.db, run_id).await?;
             // After the record says so: a subscriber told the run has ended
             // checks the record.
             self.signal(run_id, &Signal::Ended).await;
@@ -932,9 +949,24 @@ mod tests {
                 serde_json::from_value::<HubConfig>(serde_json::json!({ "kind": k })).unwrap()
             };
             assert!(matches!(kind("cable"), HubConfig::Cable));
+            // A config that always writes `uri` (from an env var that may be
+            // empty) still parses for the kinds that do not use it.
+            for k in ["postgres", "in_mem", "cable", "redis"] {
+                serde_json::from_value::<HubConfig>(serde_json::json!({ "kind": k, "uri": "" }))
+                    .unwrap_or_else(|e| panic!("{k}: {e}"));
+            }
+            let yaml: HubConfig = serde_yaml::from_str("kind: postgres\nuri: \"\"\n").unwrap();
+            assert!(matches!(yaml, HubConfig::Postgres));
             // The existing kinds keep their meaning (and keep polling).
             assert!(matches!(kind("postgres"), HubConfig::Postgres));
-            assert!(matches!(kind("redis"), HubConfig::Redis));
+            assert!(matches!(kind("redis"), HubConfig::Redis(_)));
+            let with_uri: HubConfig = serde_json::from_value(
+                serde_json::json!({ "kind": "redis", "uri": "redis://cache:6379" }),
+            )
+            .unwrap();
+            assert!(
+                matches!(with_uri, HubConfig::Redis(c) if c.uri.as_deref() == Some("redis://cache:6379"))
+            );
         }
 
         #[tokio::test]

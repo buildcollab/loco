@@ -63,6 +63,10 @@ impl std::fmt::Display for JobStatus {
 }
 
 // Queue struct now holds both a QueueProvider and QueueRegistrar
+// The Redis variant's connection pool grew with TLS support in the client.
+// Boxing it would change this public enum's shape for every app matching on
+// it, for the sake of a value that exists once per process.
+#[allow(clippy::large_enum_variant)]
 pub enum Queue {
     #[cfg(feature = "bg_redis")]
     Redis(

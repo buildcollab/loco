@@ -52,11 +52,11 @@ storage_gcp = ["opendal/services-gcs"]
 # Cache feature
 cache_inmem = ["dep:moka"]
 cache_redis = ["dep:bb8-redis", "dep:bb8"]
-bg_redis = ["dep:redis"]
+bg_redis = ["dep:redis", "dep:rustls"]
 bg_pg = ["dep:sqlx"]
 bg_sqlt = ["dep:sqlx"]
 # Realtime cable (pub/sub for WebSocket / SSE)
-cable_redis = ["dep:redis"]
+cable_redis = ["dep:redis", "dep:rustls"]
 cable_pg = ["dep:sqlx"]
 cable_sqlt = ["dep:sqlx"]
 cable_pgmq = ["dep:sqlx", "dep:pgmq"]
@@ -183,7 +183,15 @@ sqlx = { version = "0.9.0", default-features = false, features = [
 ulid = { version = "1" }
 
 # bg_redis: redis workers
-redis = { version = "1.2", features = ["aio", "tokio-comp"], optional = true }
+redis = { version = "1.2", features = [
+    "aio",
+    "tokio-comp",
+    # `rediss://` (TLS), e.g. a managed Redis with in-transit encryption.
+    # Servers are verified against the system's CA certificates.
+    "tokio-rustls-comp",
+    # reconnects on its own after a dropped connection or a failover
+    "connection-manager",
+], optional = true }
 
 # cable_pgmq: PostgreSQL Message Queue backend for realtime cable
 pgmq = { version = "0.33", optional = true }
@@ -195,6 +203,13 @@ scraper = { version = "0.27.0", features = ["deterministic"], optional = true }
 a2a = { package = "a2a-lf", version = "0.4.3", optional = true }
 a2a-server = { package = "a2a-server-lf", version = "0.6.0", optional = true }
 a2a-client = { package = "a2a-client-lf", version = "0.3.0", optional = true }
+
+# redis over TLS: rustls needs one crypto backend selected for the process;
+# see `crate::redis_tls`.
+rustls = { version = "0.23", default-features = false, features = [
+    "aws-lc-rs",
+    "std",
+], optional = true }
 
 # agui: HTTP client for the OpenAI-compatible LLM provider (SSE streaming)
 reqwest = { version = "0.13.4", default-features = false, features = [

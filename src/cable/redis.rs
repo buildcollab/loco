@@ -29,6 +29,7 @@ pub struct RedisPubSub {
 
 impl RedisPubSub {
     pub async fn connect(cfg: &RedisCableConfig) -> Result<Arc<Self>> {
+        crate::redis_tls::ensure_crypto_provider();
         let client = Client::open(cfg.uri.as_str()).map_err(Error::wrap)?;
         let publisher = client
             .get_multiplexed_async_connection()

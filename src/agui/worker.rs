@@ -159,7 +159,7 @@ pub async fn execute(
     // This node now owns the run. Tell the task's webhooks it has started; on
     // its own task, so a slow webhook does not hold the run up.
     #[cfg(feature = "a2a")]
-    tokio::spawn({
+    let announced = tokio::spawn({
         let (db, run_id) = (ctx.db.clone(), args.run_id.clone());
         async move {
             super::a2a::push::notify(&db, &run_id, super::a2a::push::Moment::Started).await;
@@ -202,8 +202,13 @@ pub async fn execute(
     // The run has settled and its record says so. Tell the task's webhooks —
     // from here, the node that ran it, so this does not depend on the node
     // that took the request still being there.
+    // After the start has been announced, so a webhook hears the two in order
+    // (and the start is not lost to the clean-up that follows a terminal task).
     #[cfg(feature = "a2a")]
-    super::a2a::push::notify(&ctx.db, &args.run_id, super::a2a::push::Moment::Settled).await;
+    {
+        let _ = announced.await;
+        super::a2a::push::notify(&ctx.db, &args.run_id, super::a2a::push::Moment::Settled).await;
+    }
     result
 }
 
@@ -788,6 +793,14 @@ pub(crate) mod tests {
         let mut ctx = crate::tests_cfg::app::get_app_context().await;
         if let Some(db) = task::tests::postgres_schema().await {
             ctx.db = db;
+        }
+        // With `AGUI_TEST_REDIS_URL` set, runs stream through the Redis hub.
+        #[cfg(any(feature = "cable_redis", feature = "bg_redis"))]
+        if let Some(url) = crate::agui::hub_redis::tests::redis_url() {
+            let hub: Arc<dyn crate::agui::hub::RunHub> = Arc::new(
+                crate::agui::hub_redis::tests::test_hub(ctx.db.clone(), &url),
+            );
+            ctx.shared_store.insert(hub);
         }
         ctx.config.agui = Some(AguiConfig {
             provider: ProviderConfig::Stub(ProviderSettings::default()),
