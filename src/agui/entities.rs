@@ -182,7 +182,10 @@ pub mod agent_runs {
         pub resumed_by: Option<String>,
         /// When the run reached a terminal state.
         pub finished_at: Option<DateTimeWithTimeZone>,
-        /// When the run was submitted (database default on insert).
+        /// Last sign of life from the node executing the run; `NULL` until a
+        /// node claims it.
+        pub heartbeat_at: Option<DateTimeWithTimeZone>,
+        /// When the run was submitted.
         pub created_at: DateTimeWithTimeZone,
     }
 

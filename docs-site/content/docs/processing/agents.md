@@ -145,7 +145,7 @@ That gives you, under `/api`:
 | `POST /agents/{agent_id}/conversations`      | open a conversation                      |
 | `GET  /conversations/{pid}/messages`         | message history                          |
 | `POST /conversations/{pid}/context`          | attach context to the system prompt      |
-| `POST /conversations/{pid}/run`              | start a run (SSE, resumable)             |
+| `POST /conversations/{pid}/run`              | start a run (SSE, resumable); `409` while one is in progress |
 | `GET  /conversations/{pid}/stream?since=N`   | resume the live stream                   |
 | `POST /conversations/{pid}/cancel`           | stop the active run                      |
 | `GET  /conversations/{pid}/tasks`            | the conversation's runs as [tasks](#tasks-the-state-of-a-run) |
@@ -238,10 +238,33 @@ A run that cannot start at all — its agent is no longer registered, its prompt
 cannot be built — fails its task and emits `RUN_ERROR` like any other failure,
 so a client tailing the stream is not left waiting.
 
+### One run per conversation, one executor per run
+
+Two guards make this safe with several server instances and a worker fleet:
+
+- **A conversation runs one thing at a time.** Starting a run while the
+  conversation already has a live one is refused with `409 Conflict`
+  (`{"error": "run_in_progress"}`); nothing is started. Clients should treat
+  this as "still working" — it can also happen for a moment after a cancel,
+  until the run has actually stopped.
+- **A run is executed once.** The executing node *claims* the run's task with a
+  conditional update that only one caller can win, so a job the queue delivers
+  twice (or retries while the first attempt is alive) does nothing the second
+  time.
+
+The claimant heartbeats every 10 seconds. If its process dies, the heartbeat
+stops; after 60 seconds the run counts as abandoned. A retried job can then
+claim it and run it again, and the conversation accepts a new run (the
+abandoned one is marked `failed`). A run that was submitted but never picked up
+— no worker is consuming the queue — stops holding its conversation after five
+minutes. The constants are `task::LEASE`, `task::HEARTBEAT_EVERY` and
+`task::QUEUED_LEASE`.
+
 > **Upgrading an existing app:** the task record adds columns to `agent_runs`.
 > Add a migration before upgrading: nullable `agent_id` (string), `scope`
 > (JSONB), `subject` (string), `result` (text), `error` (text), `interrupt`
-> (JSONB), `resumed_by` (string) and `finished_at` (timestamptz). New apps get
+> (JSONB), `resumed_by` (string), `finished_at` and `heartbeat_at`
+> (timestamptz). New apps get
 > them from `cargo loco generate agent`, along with a unique index on
 > `agent_events (run_id, seq)`.
 

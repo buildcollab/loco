@@ -472,9 +472,10 @@ mod db {
                 agent_runs::ActiveModel {
                     pid: Set(Uuid::new_v4()),
                     run_id: Set(run_id.to_string()),
-                    status: Set(TaskState::Working.as_stored().to_string()),
+                    status: Set(TaskState::Submitted.as_stored().to_string()),
                     cancel_requested: Set(false),
                     last_seq: Set(0),
+                    created_at: Set(chrono::Utc::now().fixed_offset()),
                     ..Default::default()
                 }
                 .insert(&self.db)

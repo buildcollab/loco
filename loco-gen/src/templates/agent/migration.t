@@ -169,6 +169,7 @@ impl MigrationTrait for Migration {
                 ("interrupt", ColType::JsonBinaryNull),
                 ("resumed_by", ColType::StringNull),
                 ("finished_at", ColType::TimestampWithTimeZoneNull),
+                ("heartbeat_at", ColType::TimestampWithTimeZoneNull),
             ],
             &[],
         )

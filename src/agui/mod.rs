@@ -62,7 +62,7 @@
 //! let agent = registry.get(&conversation.agent_id)?;               // resolve by id
 //! let hub = run_hub(&ctx);                                         // in-mem or DB-backed
 //! let handle = hub.start(&run_id).await?;                          // buffer + cancel token
-//! service::set_active_run(&ctx.db, conv.id, Some(&run_id)).await?; // resumable/cancellable
+//! service::acquire_active_run(&ctx.db, conv.id, None, &run_id).await?; // one run at a time (else 409)
 //! match execution {                                               // agui.execution
 //!     Inline => worker::spawn_inline(ctx.clone(), registry, args, handle.cancel),
 //!     Worker => worker::RunAgentJob::perform_later(&ctx, args).await?, // durable

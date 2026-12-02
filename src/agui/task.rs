@@ -33,15 +33,25 @@
 //! when the run pauses on an interrupt (an approval gate or `ask_user`).
 //! Answering the interrupt starts a new run; the paused task is then closed as
 //! `completed` with [`AgentTask::resumed_by`] naming the run that continues it.
+//!
+//! ## One executor per run
+//!
+//! A run is executed by whichever node [`claim`]s its task — a conditional
+//! update only one caller can win — so a job the queue delivers twice runs
+//! once. The claimant then [`heartbeat`]s. A claimed run whose heartbeat is
+//! older than [`LEASE`] is taken to be dead (its node crashed): a retried job
+//! may claim it again, and it no longer holds its conversation
+//! ([`expire_if_stale`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -121,6 +131,37 @@ impl TaskState {
 
 /// Stored statuses of a run that may still produce events.
 pub(crate) const OPEN_STATUSES: [&str; 3] = ["submitted", "running", CANCELLING];
+
+/// How long a claimed run may go without a [`heartbeat`] before it is taken to
+/// be dead.
+pub const LEASE: Duration = Duration::from_secs(60);
+
+/// How often the executing node should [`heartbeat`].
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+
+/// How long a submitted run may wait to be claimed (e.g. on the worker queue)
+/// before it stops holding its conversation.
+pub const QUEUED_LEASE: Duration = Duration::from_secs(300);
+
+fn now() -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::Utc::now().fixed_offset()
+}
+
+fn ago(d: Duration) -> chrono::DateTime<chrono::FixedOffset> {
+    now() - chrono::Duration::from_std(d).unwrap_or_default()
+}
+
+/// A claimed run whose executor has gone quiet for longer than [`LEASE`].
+fn lease_lapsed() -> Condition {
+    Condition::all().add(agent_runs::Column::HeartbeatAt.lt(ago(LEASE)))
+}
+
+/// A run no node has claimed, submitted before `cutoff`.
+fn unclaimed_since(cutoff: Duration) -> Condition {
+    Condition::all()
+        .add(agent_runs::Column::HeartbeatAt.is_null())
+        .add(agent_runs::Column::CreatedAt.lt(ago(cutoff)))
+}
 
 /// The durable record of one run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -246,6 +287,9 @@ pub async fn submit(db: &DatabaseConnection, new: NewTask) -> Result<AgentTask> 
             ..Default::default()
         },
     };
+    // Unclaimed, as of now.
+    am.created_at = Set(now());
+    am.heartbeat_at = Set(None);
     am.status = Set(TaskState::Submitted.as_stored().to_string());
     am.cancel_requested = Set(false);
     am.conversation_id = Set(new.conversation_id);
@@ -258,7 +302,6 @@ pub async fn submit(db: &DatabaseConnection, new: NewTask) -> Result<AgentTask> 
     am.resumed_by = Set(None);
     am.finished_at = Set(None);
     am.save(db).await?;
-    // Re-read so database-supplied columns (`created_at`) are populated.
     get(db, &new.run_id).await?.ok_or(crate::Error::NotFound)
 }
 
@@ -358,6 +401,151 @@ pub async fn request_cancel(db: &DatabaseConnection, run_id: &str) -> Result<boo
         .exec(db)
         .await?;
     Ok(closed.rows_affected > 0)
+}
+
+/// The outcome of [`claim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// This caller owns the run and must execute it (and [`heartbeat`]).
+    Claimed,
+    /// A cancel arrived before any node started the run. The task is now
+    /// [`TaskState::Canceled`]; there is nothing to execute.
+    Cancelled,
+    /// Another node is executing the run, or it has already settled. Do not
+    /// execute it.
+    Taken,
+}
+
+/// Claim a run for execution. Exactly one caller wins a given run: each case is
+/// a single conditional update.
+///
+/// - a `submitted` run is claimed;
+/// - a `working` run is claimed again only when its executor is dead (its
+///   heartbeat is older than [`LEASE`]) — a retried job taking over;
+/// - a run cancelled before anyone started it settles as canceled;
+/// - a run with no task at all (the caller never [`submit`]ted one) is the
+///   caller's to execute, unguarded.
+///
+/// # Errors
+/// Propagates DB errors.
+pub async fn claim(db: &DatabaseConnection, run_id: &str) -> Result<Claim> {
+    let dead = || {
+        Condition::any()
+            .add(lease_lapsed())
+            .add(unclaimed_since(LEASE))
+    };
+    let claimed = agent_runs::Entity::update_many()
+        .col_expr(
+            agent_runs::Column::Status,
+            Expr::value(TaskState::Working.as_stored()),
+        )
+        .col_expr(agent_runs::Column::HeartbeatAt, Expr::value(now()))
+        .filter(agent_runs::Column::RunId.eq(run_id))
+        .filter(
+            Condition::any()
+                .add(agent_runs::Column::Status.eq(TaskState::Submitted.as_stored()))
+                .add(
+                    Condition::all()
+                        .add(agent_runs::Column::Status.eq(TaskState::Working.as_stored()))
+                        .add(dead()),
+                ),
+        )
+        .exec(db)
+        .await?;
+    if claimed.rows_affected > 0 {
+        return Ok(Claim::Claimed);
+    }
+    let cancelled = agent_runs::Entity::update_many()
+        .col_expr(
+            agent_runs::Column::Status,
+            Expr::value(TaskState::Canceled.as_stored()),
+        )
+        .col_expr(agent_runs::Column::FinishedAt, Expr::value(now()))
+        .filter(agent_runs::Column::RunId.eq(run_id))
+        .filter(agent_runs::Column::Status.eq(CANCELLING))
+        .filter(
+            Condition::any()
+                .add(agent_runs::Column::HeartbeatAt.is_null())
+                .add(lease_lapsed()),
+        )
+        .exec(db)
+        .await?;
+    if cancelled.rows_affected > 0 {
+        return Ok(Claim::Cancelled);
+    }
+    if find_row(db, run_id).await?.is_none() {
+        return Ok(Claim::Claimed);
+    }
+    Ok(Claim::Taken)
+}
+
+/// Record that the node executing `run_id` is alive. Call every
+/// [`HEARTBEAT_EVERY`] while the run is in flight.
+///
+/// # Errors
+/// Propagates DB errors.
+pub async fn heartbeat(db: &DatabaseConnection, run_id: &str) -> Result<()> {
+    agent_runs::Entity::update_many()
+        .col_expr(agent_runs::Column::HeartbeatAt, Expr::value(now()))
+        .filter(agent_runs::Column::RunId.eq(run_id))
+        .filter(agent_runs::Column::Status.is_in([TaskState::Working.as_stored(), CANCELLING]))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Whether `run_id` no longer holds its conversation: it has settled, has no
+/// task, or was abandoned — claimed by a node that stopped heartbeating
+/// ([`LEASE`]), or never claimed within [`QUEUED_LEASE`]. An abandoned run is
+/// failed here, so a node that picks it up late will not execute it.
+///
+/// Returns `false` while the run is live.
+///
+/// # Errors
+/// Propagates DB errors.
+pub async fn expire_if_stale(db: &DatabaseConnection, run_id: &str) -> Result<bool> {
+    agent_runs::Entity::update_many()
+        .col_expr(
+            agent_runs::Column::Status,
+            Expr::value(TaskState::Failed.as_stored()),
+        )
+        .col_expr(
+            agent_runs::Column::Error,
+            Expr::value("run abandoned: its executor stopped responding"),
+        )
+        .col_expr(agent_runs::Column::FinishedAt, Expr::value(now()))
+        .filter(agent_runs::Column::RunId.eq(run_id))
+        .filter(agent_runs::Column::Status.is_in(OPEN_STATUSES))
+        .filter(
+            Condition::any()
+                .add(lease_lapsed())
+                .add(unclaimed_since(QUEUED_LEASE)),
+        )
+        .exec(db)
+        .await?;
+    Ok(find_row(db, run_id)
+        .await?
+        .is_none_or(|row| TaskState::from_stored(&row.status).is_settled()))
+}
+
+/// Fail a task that was opened but will not run (e.g. its conversation turned
+/// out to be busy). Only an unsettled task is touched.
+///
+/// # Errors
+/// Propagates DB errors.
+pub async fn reject(db: &DatabaseConnection, run_id: &str, reason: &str) -> Result<()> {
+    agent_runs::Entity::update_many()
+        .col_expr(
+            agent_runs::Column::Status,
+            Expr::value(TaskState::Failed.as_stored()),
+        )
+        .col_expr(agent_runs::Column::Error, Expr::value(reason))
+        .col_expr(agent_runs::Column::FinishedAt, Expr::value(now()))
+        .filter(agent_runs::Column::RunId.eq(run_id))
+        .filter(agent_runs::Column::Status.is_in(OPEN_STATUSES))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 /// Apply a lifecycle event to a run's task. Events that carry no lifecycle
@@ -519,6 +707,7 @@ pub(crate) mod tests {
                 ("interrupt", ColType::JsonBinaryNull),
                 ("resumed_by", ColType::StringNull),
                 ("finished_at", ColType::TimestampWithTimeZoneNull),
+                ("heartbeat_at", ColType::TimestampWithTimeZoneNull),
             ],
             &[],
         )
@@ -738,6 +927,93 @@ pub(crate) mod tests {
                 .len(),
             1
         );
+    }
+
+    /// Backdate a run's heartbeat, as if its executor went quiet.
+    pub(crate) async fn silence(db: &DatabaseConnection, run_id: &str, secs: u64) {
+        agent_runs::Entity::update_many()
+            .col_expr(
+                agent_runs::Column::HeartbeatAt,
+                Expr::value(ago(Duration::from_secs(secs))),
+            )
+            .filter(agent_runs::Column::RunId.eq(run_id))
+            .exec(db)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_one_caller_claims_a_run() {
+        let db = db_with_run_tables().await;
+        submit(&db, new_task("once")).await.unwrap();
+        assert_eq!(claim(&db, "once").await.unwrap(), Claim::Claimed);
+        assert_eq!(
+            get(&db, "once").await.unwrap().unwrap().state,
+            TaskState::Working
+        );
+        // A second delivery of the same job, while the first is alive.
+        assert_eq!(claim(&db, "once").await.unwrap(), Claim::Taken);
+        // A settled run is never executed again.
+        record(&db, "once", &finished(RunOutcome::Success, None), "")
+            .await
+            .unwrap();
+        assert_eq!(claim(&db, "once").await.unwrap(), Claim::Taken);
+        // A run nobody opened a task for is the caller's, unguarded.
+        assert_eq!(claim(&db, "untracked").await.unwrap(), Claim::Claimed);
+    }
+
+    #[tokio::test]
+    async fn a_dead_executors_run_can_be_claimed_again() {
+        let db = db_with_run_tables().await;
+        submit(&db, new_task("crashed")).await.unwrap();
+        assert_eq!(claim(&db, "crashed").await.unwrap(), Claim::Claimed);
+        // Still heartbeating: not up for grabs, and it holds its conversation.
+        heartbeat(&db, "crashed").await.unwrap();
+        assert_eq!(claim(&db, "crashed").await.unwrap(), Claim::Taken);
+        assert!(!expire_if_stale(&db, "crashed").await.unwrap());
+
+        silence(&db, "crashed", LEASE.as_secs() + 5).await;
+        assert_eq!(claim(&db, "crashed").await.unwrap(), Claim::Claimed);
+        // The takeover renewed the lease.
+        assert_eq!(claim(&db, "crashed").await.unwrap(), Claim::Taken);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_pickup_settles_without_running() {
+        let db = db_with_run_tables().await;
+        submit(&db, new_task("queued")).await.unwrap();
+        assert!(request_cancel(&db, "queued").await.unwrap());
+        assert_eq!(claim(&db, "queued").await.unwrap(), Claim::Cancelled);
+        assert_eq!(
+            get(&db, "queued").await.unwrap().unwrap().state,
+            TaskState::Canceled
+        );
+        assert_eq!(claim(&db, "queued").await.unwrap(), Claim::Taken);
+
+        // A cancel on a run a live executor holds is that executor's to honour.
+        submit(&db, new_task("live")).await.unwrap();
+        claim(&db, "live").await.unwrap();
+        request_cancel(&db, "live").await.unwrap();
+        assert_eq!(claim(&db, "live").await.unwrap(), Claim::Taken);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_run_is_failed_and_frees_its_conversation() {
+        let db = db_with_run_tables().await;
+        submit(&db, new_task("gone")).await.unwrap();
+        // Freshly queued: it still holds the conversation.
+        assert!(!expire_if_stale(&db, "gone").await.unwrap());
+        claim(&db, "gone").await.unwrap();
+        silence(&db, "gone", LEASE.as_secs() + 5).await;
+        assert!(expire_if_stale(&db, "gone").await.unwrap());
+        let task = get(&db, "gone").await.unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Failed);
+        assert!(task.error.unwrap().contains("abandoned"));
+        // A node that turns up late does not run it.
+        assert_eq!(claim(&db, "gone").await.unwrap(), Claim::Taken);
+        // Settled and unknown runs hold nothing.
+        assert!(expire_if_stale(&db, "gone").await.unwrap());
+        assert!(expire_if_stale(&db, "never-existed").await.unwrap());
     }
 
     #[tokio::test]
