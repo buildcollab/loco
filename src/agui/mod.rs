@@ -89,11 +89,6 @@ pub mod eval;
 pub mod event;
 pub mod guardrail;
 pub mod hub;
-#[cfg(all(
-    feature = "with-db",
-    any(feature = "cable_redis", feature = "bg_redis")
-))]
-pub mod hub_redis;
 pub mod interact;
 pub mod memory;
 pub mod protocol;
@@ -143,11 +138,11 @@ pub use eval::{run_case, run_suite, EvalCase, EvalOutcome};
 pub use event::AgentEvent;
 pub use guardrail::{BudgetLimiter, Guardrail, NoGuardrail, TokenBudget, Unlimited};
 pub use hub::{
-    channel_stream, in_memory, HubEvent, HubEventStream, HubSink, InMemoryRunHub, RunHandle,
-    RunHub, DEFAULT_BUFFER_CAP,
+    channel_stream, in_memory, HubEvent, HubEventStream, HubSink, InMemoryRunHub, Replay,
+    RunHandle, RunHub, DEFAULT_BUFFER_CAP, STREAM_RESET,
 };
 #[cfg(feature = "with-db")]
-pub use hub::{run_hub, DbRunHub};
+pub use hub::{run_hub, SharedRunHub};
 pub use interact::builtin_interact_tools;
 pub use memory::builtin_memory_tools;
 #[cfg(feature = "with-db")]

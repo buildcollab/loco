@@ -801,7 +801,7 @@ pub(crate) mod tests {
         Some(sea_orm::Database::connect(opts).await.expect("connect"))
     }
 
-    /// Create the `agent_runs` + `agent_events` tables as the generated
+    /// Create the `agent_runs` table as the generated
     /// migration does, on a fresh in-memory database.
     pub(crate) async fn db_with_run_tables() -> DatabaseConnection {
         let mut ctx = crate::tests_cfg::app::get_app_context().await;
@@ -820,6 +820,7 @@ pub(crate) mod tests {
                 ("status", ColType::String),
                 ("cancel_requested", ColType::BooleanWithDefault(false)),
                 ("last_seq", ColType::BigIntegerWithDefault(0)),
+                ("snapshot", ColType::JsonBinaryNull),
                 ("agent_id", ColType::StringNull),
                 ("scope", ColType::JsonBinaryNull),
                 ("subject", ColType::StringNull),
@@ -836,21 +837,6 @@ pub(crate) mod tests {
         )
         .await
         .expect("create agent_runs");
-        create_table(
-            &m,
-            "agent_events",
-            &[
-                ("id", ColType::PkAuto),
-                ("pid", ColType::UuidUniq),
-                ("run_id", ColType::String),
-                ("seq", ColType::BigInteger),
-                ("name", ColType::String),
-                ("payload", ColType::JsonBinaryNull),
-            ],
-            &[],
-        )
-        .await
-        .expect("create agent_events");
         ctx.db
     }
 

@@ -1,7 +1,7 @@
 //! # Framework-owned agent entities
 //!
 //! SeaORM entities for the agent-runtime tables (`conversations`, `messages`,
-//! `tool_calls`, `context_items`, `agent_runs`, `agent_events`). Keeping these
+//! `tool_calls`, `context_items`, `agent_runs`). Keeping these
 //! in the framework is what lets [`DbStore`](super::store::DbStore) and
 //! [`DbRunHub`](super::hub::DbRunHub) be **library** code rather than generated
 //! into every app: the app owns the schema (the generated migration creates the
@@ -162,9 +162,13 @@ pub mod agent_runs {
         pub status: String,
         /// Cross-node cancel flag; the owning node polls it and flips its token.
         pub cancel_requested: bool,
-        /// Newest published event sequence number (written when the run's
-        /// stream is finished).
+        /// The sequence number of the last event `snapshot` includes.
         pub last_seq: i64,
+        /// The run so far, as a compacted list of its events — what a
+        /// subscriber that joins late is sent (see
+        /// [`Replay`](crate::agui::hub::Replay)).
+        #[sea_orm(column_type = "JsonBinary", nullable)]
+        pub snapshot: Option<Json>,
         /// The agent's registry name.
         pub agent_id: Option<String>,
         /// Tenancy value copied from the conversation when the run was submitted.
@@ -195,30 +199,6 @@ pub mod agent_runs {
         pub status_at: Option<DateTimeWithTimeZone>,
         /// When the run was submitted.
         pub created_at: DateTimeWithTimeZone,
-    }
-
-    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-    pub enum Relation {}
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-pub mod agent_events {
-    //! The ordered per-run event log the run hub replays on reconnect.
-    use sea_orm::entity::prelude::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, serde::Serialize)]
-    #[sea_orm(table_name = "agent_events")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i32,
-        #[sea_orm(unique)]
-        pub pid: Uuid,
-        pub run_id: String,
-        pub seq: i64,
-        pub name: String,
-        #[sea_orm(column_type = "JsonBinary", nullable)]
-        pub payload: Option<Json>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

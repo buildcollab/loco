@@ -8,9 +8,9 @@
 //! When `agui.execution` is `worker`, the controller instead enqueues a
 //! [`RunAgentJob`] on the background-worker queue ([`crate::bgworker`]). A worker
 //! picks it up and drives the run through [`execute`], publishing to the
-//! (DB-backed) hub. Because the hub streams through the `agent_events` table,
-//! the web node that took the request keeps streaming to the client while a
-//! different node produces. The run is now durable: it survives a web-process
+//! (shared) hub. Because that hub carries events between nodes, the web node
+//! that took the request keeps streaming to the client while a different node
+//! produces. The run is now durable: it survives a web-process
 //! restart and can be retried by the queue.
 //!
 //! ## Wiring (generated into an app)
@@ -794,11 +794,12 @@ pub(crate) mod tests {
         if let Some(db) = task::tests::postgres_schema().await {
             ctx.db = db;
         }
-        // With `AGUI_TEST_REDIS_URL` set, runs stream through the Redis hub.
-        #[cfg(any(feature = "cable_redis", feature = "bg_redis"))]
-        if let Some(url) = crate::agui::hub_redis::tests::redis_url() {
+        // With `AGUI_TEST_SHARED_HUB` set, runs stream through the multi-node
+        // hub (over the test cable) instead of the in-process one.
+        if std::env::var("AGUI_TEST_SHARED_HUB").is_ok() {
+            let cable = crate::agui::hub::test_cable().await;
             let hub: Arc<dyn crate::agui::hub::RunHub> = Arc::new(
-                crate::agui::hub_redis::tests::test_hub(ctx.db.clone(), &url),
+                crate::agui::hub::SharedRunHub::new(ctx.db.clone(), Some(cable)),
             );
             ctx.shared_store.insert(hub);
         }
@@ -808,7 +809,7 @@ pub(crate) mod tests {
             execution: Default::default(),
         });
         let m = SchemaManager::new(&ctx.db);
-        let tables: [(&str, Vec<(&str, ColType)>); 9] = [
+        let tables: [(&str, Vec<(&str, ColType)>); 8] = [
             (
                 "agent_push_configs",
                 vec![
@@ -901,6 +902,7 @@ pub(crate) mod tests {
                     ("status", ColType::String),
                     ("cancel_requested", ColType::BooleanWithDefault(false)),
                     ("last_seq", ColType::BigIntegerWithDefault(0)),
+                    ("snapshot", ColType::JsonBinaryNull),
                     ("agent_id", ColType::StringNull),
                     ("scope", ColType::JsonBinaryNull),
                     ("subject", ColType::StringNull),
@@ -912,15 +914,6 @@ pub(crate) mod tests {
                     ("heartbeat_at", ColType::TimestampWithTimeZoneNull),
                     ("task_id", ColType::StringNull),
                     ("status_at", ColType::TimestampWithTimeZoneNull),
-                ],
-            ),
-            (
-                "agent_events",
-                vec![
-                    ("run_id", ColType::String),
-                    ("seq", ColType::BigInteger),
-                    ("name", ColType::String),
-                    ("payload", ColType::JsonBinaryNull),
                 ],
             ),
         ];

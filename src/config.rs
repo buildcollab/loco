@@ -577,51 +577,27 @@ impl ProviderConfig {
     }
 }
 
-/// Run-hub backend: where per-run events are buffered and cancellation is
-/// coordinated.
-///
-/// In-memory is single-process; the others support multi-node deploys.
-/// `postgres` and `cable` log events to a database table
-/// ([`DbRunHub`](crate::agui::hub::DbRunHub)) that subscribers replay from —
-/// `postgres` has them poll it for new events, `cable` has them told over the
-/// app's [`cable`](Config::cable). `redis` keeps the event stream in Redis
-/// instead, off the database entirely.
+/// Run-hub backend: how a run's events reach the clients following it.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HubConfig {
     /// Process-local buffer + broadcast. Single node only.
     #[default]
     InMem,
-    /// Keep each run's event stream in Redis
-    /// ([`RedisRunHub`](crate::agui::hub_redis::RedisRunHub)): streaming a run
-    /// then costs the database nothing — no row per event, no polling.
-    /// Multi-node. The task record and messages stay in the database.
+    /// Multi-node ([`SharedRunHub`](crate::agui::hub::SharedRunHub)). Live
+    /// events travel over the app's [`cable`](Config::cable) — whichever
+    /// backend that is — and are not stored one by one; the run's task record
+    /// carries a compact snapshot (about one write a second while a run
+    /// streams) that late or reconnecting subscribers are resynced from.
     ///
-    /// Needs a Redis URL: `uri` here, or else the `cable:` section's when that
-    /// is a Redis cable. With neither, this falls back to the database hub
-    /// (what `kind: redis` did before it had a Redis backend).
-    Redis(RedisHubConfig),
-    /// Persist events to the DB; subscribers poll the log (every 250 ms).
-    /// Multi-node.
-    Postgres,
-    /// Persist events to the DB, and announce each event, cancel and finish on
-    /// the app's [`cable`](Config::cable) so subscribers are told instead of
-    /// polling. Multi-node. Requires a `cable:` section (without one this
-    /// behaves like `postgres`).
+    /// Live delivery is as prompt as the cable: immediate on `Redis`; one
+    /// `polling_interval_ms` on the polled `Postgres` / `Sqlite` cables. With
+    /// no `cable:` section, subscribers follow the snapshot alone, in steps of
+    /// about half a second.
     ///
-    /// Delivery is as prompt as the cable: immediate on `Redis`; one
-    /// `polling_interval_ms` on the polled `Postgres` / `Sqlite` cables, so
-    /// keep that low (its default is 100 ms).
+    /// `postgres` and `redis` are accepted as older names for this kind.
+    #[serde(alias = "postgres", alias = "redis")]
     Cable,
-}
-
-/// Settings for the Redis [run hub](HubConfig::Redis).
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct RedisHubConfig {
-    /// `redis://` or `rediss://` (TLS) URL. Empty or unset: use the Redis
-    /// cable's.
-    #[serde(default)]
-    pub uri: Option<String>,
 }
 
 /// User authentication configuration.

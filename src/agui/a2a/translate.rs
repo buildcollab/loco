@@ -122,6 +122,13 @@ impl Translator {
                 )]);
                 out.push(self.status_with(A2aState::Working, Some(message), Some(metadata)));
             }
+            // The hub is resending the run from its start: what follows replaces
+            // this run's text, so the next chunk must not be appended to it.
+            AgentEvent::Custom { name, .. } if name == crate::agui::hub::STREAM_RESET => {
+                self.held = None;
+                self.response_exists = false;
+                self.first_chunk = true;
+            }
             AgentEvent::Custom { name, value } if name == "artifact" => {
                 if let Some(artifact) = value.get("artifact").and_then(artifact_from_json) {
                     out.push(StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {

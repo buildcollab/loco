@@ -185,61 +185,23 @@ Two properties fall out of this:
 
 ### Backends
 
-| `agui.hub` | Backend            | Scope                                                        |
-|------------|--------------------|-------------------------------------------------------------|
-| `in_mem`   | `InMemoryRunHub`   | Single process — a per-run buffer + broadcast. The default. |
-| `redis`    | `RedisRunHub`      | Multi-node — the event stream lives in Redis, off the database entirely. |
-| `postgres` | `DbRunHub`         | Multi-node — same, over Postgres.                           |
-| `cable`    | `DbRunHub` + cable | Multi-node — same log, with live delivery over the app's cable instead of polling. |
+| `agui.hub` | Backend          | Scope                                                        |
+|------------|------------------|--------------------------------------------------------------|
+| `in_mem`   | `InMemoryRunHub` | Single process — a per-run buffer + broadcast. The default.  |
+| `cable`    | `SharedRunHub`   | Multi-node — live events over the app's [cable](@/docs/processing/cable.md), a snapshot on the task record. |
 
-With a DB-backed hub any node can serve a reconnect, because the event log lives
-in the database rather than one process's memory. Sequence numbers continue from
-the log, so a run picked up again (a retried worker job, another node) appends
-rather than restarting at 1.
+(`postgres` and `redis` are accepted as older names for `cable`.)
 
-### Keeping the stream off the database: `redis`
+### How the multi-node hub works: durable state, ephemeral stream
 
-A run emits an event for every chunk of text the model streams. With the
-database kinds above that is a row per chunk, plus every open stream reading
-the table. `kind: redis` moves all of that to Redis:
-
-```yaml
-agui:
-  hub:
-    kind: redis
-    uri: "{{ get_env(name='REDIS_URL') }}"   # redis:// or rediss:// (TLS)
-```
-
-Each run's events go to a Redis Stream; a subscriber follows it with a blocking
-read, which is both the replay and the live tail, and a cancel is a key the
-node running the run watches. Streaming a run then does **no** database writes
-or reads. The database keeps what is durable: the task record (a handful of
-writes per run) and the conversation's messages.
-
-What that trades away: the Redis stream is a live buffer, not a record. It
-expires an hour after the run's last event, and if Redis loses it mid-run,
-clients following that run stop receiving events — the run itself still
-completes and its result is still stored. Subscribers and publishers reconnect
-by themselves after a dropped connection or a failover, resuming from the
-sequence number they had.
-
-Without `uri`, the URL of a Redis `cable:` is used; with neither, `redis` falls
-back to the database hub (which is all it was before it had a Redis backend).
-An app can also supply its own `RunHub` by inserting an `Arc<dyn RunHub>` into
-`ctx.shared_store`.
-
-### Live delivery on the database hub: cable or polling
-
-The log is what a subscription *replays* from. How a subscriber learns of *new*
-events depends on the hub kind:
-
-- **`postgres`**: subscribers poll the log every 250 ms and the node running a
-  run checks for a cancel every second. Needs nothing else.
-- **`cable`**: the hub also announces each event, cancel and finish on the
-  app's [cable](@/docs/processing/cable.md) (topic `agui:run:{run_id}`).
-  Subscribers wait for the announcement — which carries the event, so an
-  up-to-date subscriber does not read the log at all — and the node running a
-  run hears a cancel at once.
+A run emits an event for every chunk of text the model streams. Those events
+are **not stored one by one**. They are sent to subscribers over the app's
+cable as they happen — whichever backend `cable:` names (Redis, Postgres, ...).
+What is stored, on the run's task record, is a *snapshot*: the run so far,
+compacted (consecutive text chunks merged into one event), saved about once a
+second and whenever the run settles or calls a tool. Streaming a run therefore
+costs the database roughly one small write a second, however fast the model
+produces text.
 
 ```yaml
 agui:
@@ -247,19 +209,25 @@ agui:
     kind: cable
 cable:
   kind: Redis
-  uri: "{{ get_env(name='REDIS_URL') }}"
+  uri: "{{ get_env(name='REDIS_URL') }}"   # redis:// or rediss:// (TLS)
 ```
 
-Delivery over the cable is as prompt as the cable itself: immediate on `Redis`,
-but one `polling_interval_ms` on the `Postgres` / `Sqlite` cables, which are
-themselves polled tables. Keep that interval low (it defaults to 100 ms) before
-choosing `kind: cable` — with a cable polled every 2 s, events would arrive 2 s
-late. That is why this is a separate kind and not what `postgres` does.
+A subscriber is sent the snapshot, then the live events after it. If it joins
+late, reconnects, or misses an event, it is sent a `CUSTOM` event named
+`stream_reset` followed by the current snapshot: **what follows replaces its
+picture of the run in progress** instead of adding to it. A client must handle
+that event by discarding the run's partial text and tool calls and rebuilding
+them from the events that follow. In exchange, a client always converges on the
+truth, from any node, with no per-event log to keep.
 
-The cable only has to be fast, not reliable. A subscriber that misses an
-announcement, or gets one out of order, goes back to the log, and re-reads it
-every two seconds regardless. With the `Postgres` cable each event costs one
-extra insert (the announcement row); with `Redis`, one `PUBLISH`.
+Live delivery is as prompt as the cable: immediate on `Redis`; one
+`polling_interval_ms` on the `Postgres` / `Sqlite` cables, which are polled
+tables. With no `cable:` section at all, subscribers follow the snapshot alone —
+correct, but in steps of about half a second.
+
+Sequence numbers (the SSE `id:`) only grow, including across a run that is
+picked up again by another node. An app can supply its own `RunHub` by inserting
+an `Arc<dyn RunHub>` into `ctx.shared_store`.
 
 ## Tasks: the state of a run
 
@@ -342,10 +310,11 @@ settled run's id is refused (`409`, `run_already_settled`).
 > `heartbeat_at` and `status_at` (timestamptz); plus nullable `messages.run_id`
 > and `artifacts.task_id` (strings), and — for the A2A interface — an
 > `agent_push_configs` table (`task_id`, `config_id` strings, `config` JSONB).
+> Also add nullable `agent_runs.snapshot` (JSONB). The `agent_events` table is
+> no longer used and can be dropped once no older build is running.
 > Backfill `task_id = run_id` and `status_at = COALESCE(finished_at,
 > created_at)` on existing runs. New apps get
-> them from `cargo loco generate agent`, along with a unique index on
-> `agent_events (run_id, seq)`.
+> them from `cargo loco generate agent`.
 
 ## A2A: agent-to-agent
 
