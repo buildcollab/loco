@@ -48,6 +48,7 @@ pub struct A2aHandler {
     ctx: AppContext,
     /// The push configurations, when the agent offers push notifications.
     push: Option<DbPushConfigStore>,
+    tool_activity: bool,
 }
 
 impl A2aHandler {
@@ -56,12 +57,14 @@ impl A2aHandler {
         store: A2aTaskStore,
         ctx: AppContext,
         push: Option<DbPushConfigStore>,
+        tool_activity: bool,
     ) -> Self {
         Self {
             inner,
             store,
             ctx,
             push,
+            tool_activity,
         }
     }
 
@@ -151,7 +154,8 @@ impl RequestHandler for A2aHandler {
             .iter()
             .flatten()
             .any(|a| a.artifact_id == RESPONSE_ARTIFACT);
-        let translator = Translator::new(&task.id, &task.context_id, &run_id, has_response);
+        let translator = Translator::new(&task.id, &task.context_id, &run_id, has_response)
+            .with_tool_activity(self.tool_activity);
         let events = run_hub(&self.ctx)
             .subscribe(&run_id, 0)
             .await

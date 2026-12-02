@@ -310,7 +310,7 @@ settled run's id is refused (`409`, `run_already_settled`).
 > `heartbeat_at` and `status_at` (timestamptz); plus nullable `messages.run_id`
 > and `artifacts.task_id` (strings), and — for the A2A interface — an
 > `agent_push_configs` table (`task_id`, `config_id` strings, `config` JSONB).
-> Also add nullable `agent_runs.snapshot` (JSONB). The `agent_events` table is
+> Also add nullable `agent_runs.snapshot` (JSONB) and `agent_runs.parent_run_id` (string). The `agent_events` table is
 > no longer used and can be dropped once no older build is running.
 > Backfill `task_id = run_id` and `status_at = COALESCE(finished_at,
 > created_at)` on existing runs. New apps get
@@ -394,6 +394,13 @@ and artifacts); the answer is not pushed chunk by chunk. Each webhook is tried
 once per notification, with a 10-second timeout, and failures are logged.
 Webhook URLs that resolve into private or loopback networks are refused. A
 task's webhooks are deleted when it reaches a terminal state.
+
+### An agent is opaque to its callers
+
+An A2A caller sees a task's state, its answer and its artifacts — not how the
+work was done. Tool calls are not reported. To report them (a status message
+`Using tool …` with a `toolCall` metadata entry), mount with
+`A2aOptions::new(url).show_tool_activity()`.
 
 ### Calling a remote agent
 
@@ -527,6 +534,59 @@ DB-backed `agui.hub`.
 > worker picks the job up, not at enqueue time. The HTTP `POST /run` endpoint
 > and `start_run` behave identically here.
 
+### Jobs: run an agent and take its typed result
+
+When code — not a person — wants an agent's answer (classify this upload, draft
+that plan), use `run_job`. It starts a headless run, waits for it to settle and
+parses the answer into your type:
+
+```rust
+#[derive(serde::Deserialize)]
+struct Rooms { rooms: Vec<String> }
+
+let rooms: Rooms = loco_rs::agui::worker::run_job(
+    &ctx, &registry, "room_detector",
+    "List the rooms on this floor plan: …",
+    Principal::default(),
+    Some(json!({ "organization_id": 42 })),
+    std::time::Duration::from_secs(120),
+).await?;
+```
+
+Give the agent a `response_schema` so the answer is JSON by construction; the
+parser also accepts JSON wrapped in a code fence or surrounded by prose. A run
+that fails, is cancelled, pauses for input or outlives the timeout is an `Err`.
+The pieces are available separately: `task::wait(db, run_id, timeout)` blocks
+until a run settles (on any node), and `AgentTask::output::<T>()` parses a
+settled task's result.
+
+## Delegation: subagents are runs
+
+An agent names the other registered agents it may hand work to:
+
+```rust
+fn subagents(&self, _ctx: &AgentCtx<'_>) -> Vec<String> {
+    vec!["researcher".into(), "estimator".into()]
+}
+```
+
+Each becomes a tool the model can call with one string — the brief. The
+delegate then runs as **a run of its own**: a fresh conversation in the parent's
+tenancy scope, its own task record (`parent_run_id` points back; list them with
+`task::children`), its own stored transcript, executed inline or on the worker
+queue like any run. The parent gets back only the delegate's final answer, so a
+delegate's exploration never fills the parent's context.
+
+- A delegate starts with **only the brief** — none of the parent's history.
+  Write agents' prompts to put everything needed into the brief.
+- A delegate that fails is an error to the parent, not an answer.
+- A delegate that pauses for approval pauses the parent; answering the parent's
+  interrupt answers the delegate.
+- Cancelling the parent cancels its running delegates.
+- Delegation depth is capped (`delegate::MAX_DEPTH`, 3): at the cap a run is
+  simply not offered delegates. A delegate has `delegate::DELEGATE_TIMEOUT`
+  (15 minutes) to settle.
+
 ## Tools, hooks & authorization
 
 - **Tools** (`src/agents/<name>/tools.rs`) are typed: each declares a `ToolSpec`
@@ -540,6 +600,47 @@ DB-backed `agui.hub`.
 - **Authorization** runs *before* hooks: an agent's `authorizer` can deny a tool
   call or require human approval. Approval surfaces as an AG-UI interrupt; the
   client answers by POSTing a `resume` instruction to `/run`.
+
+### Permission rules
+
+`PermissionRules` is an authorizer built from three lists, checked in a fixed
+order — **deny, then ask, then allow** — with the first match deciding:
+
+```rust
+fn authorizer(&self, _ctx: &AgentCtx<'_>) -> Arc<dyn ToolAuthorizer> {
+    Arc::new(
+        PermissionRules::new()
+            .deny("delete_project")     // refused, and never offered to the model
+            .ask("send_*")              // always needs a person
+            .allow("create_task")       // routine write: runs without a prompt
+            .or_else(Arc::new(MyTenantChecks)), // everything else
+    )
+}
+```
+
+A pattern is a tool name or a prefix ending in `*`. A deny always beats an
+allow, so adding an allow can never open what a deny closed. A tool denied by
+its exact name is hidden: it is left out of what the model is offered. Calls no
+rule matches fall through to `or_else` (default: reads run, writes ask).
+`ToolDecision::AllowUnprompted` is the decision behind `allow` — an authorizer
+of your own can return it to skip the approval gate for a write.
+
+The rules are enforced by the runtime. Nothing in a prompt, a tool result or a
+message from another agent changes them.
+
+### Who may answer an interrupt
+
+An approval is consent to act for someone, so it is tied to a person. By default
+only the principal who **started** a run may answer its interrupt; anyone else
+gets `403 not_your_run` and the run stays paused for its owner. (A run with no
+identifiable starter — a headless job — can be answered by whoever can reach
+it.) Widen it per agent:
+
+```rust
+fn may_answer(&self, starter: Option<&str>, answerer: &Principal) -> bool {
+    starter == answerer.subject.as_deref() || answerer.scopes.iter().any(|s| s == "runs:approve")
+}
+```
 
 ## Tool context, artifacts, tenancy & tokens
 

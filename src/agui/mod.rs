@@ -91,6 +91,7 @@ pub mod guardrail;
 pub mod hub;
 pub mod interact;
 pub mod memory;
+pub mod permissions;
 pub mod protocol;
 pub mod provider;
 pub mod runtime;
@@ -108,6 +109,8 @@ pub mod a2a;
 pub mod context_tool;
 #[cfg(feature = "with-db")]
 pub mod controller;
+#[cfg(feature = "with-db")]
+pub mod delegate;
 #[cfg(feature = "with-db")]
 pub mod entities;
 #[cfg(feature = "with-db")]
@@ -145,6 +148,7 @@ pub use hub::{
 pub use hub::{run_hub, SharedRunHub};
 pub use interact::builtin_interact_tools;
 pub use memory::builtin_memory_tools;
+pub use permissions::PermissionRules;
 #[cfg(feature = "with-db")]
 pub use scope::{NoScope, ScopeResolver};
 #[cfg(feature = "with-db")]
@@ -160,7 +164,7 @@ pub use store::{DbArtifactStore, DbMemoryStore, DbStore};
 pub use task::{AgentTask, NewTask, TaskFilter, TaskSink, TaskState};
 #[cfg(feature = "with-db")]
 pub use worker::{
-    dispatch_run, execute, spawn_inline, start_run, RunAgentJob, RunArgs, StartedRun,
+    dispatch_run, execute, run_job, spawn_inline, start_run, RunAgentJob, RunArgs, StartedRun,
 };
 // Re-exported so generated app code can build cancellation tokens / run hubs
 // without adding `tokio-util` as a direct dependency.

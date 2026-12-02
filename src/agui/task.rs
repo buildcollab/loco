@@ -207,6 +207,8 @@ pub struct AgentTask {
     pub interrupt: Option<Value>,
     /// The run that continued this one after its interrupt was answered.
     pub resumed_by: Option<String>,
+    /// The run that delegated this one to a subagent, if any.
+    pub parent: Option<String>,
     /// Tenancy value copied from the conversation. Not serialized.
     #[serde(skip)]
     pub scope: Option<Value>,
@@ -234,11 +236,72 @@ impl From<agent_runs::Model> for AgentTask {
             error: m.error,
             interrupt: m.interrupt,
             resumed_by: m.resumed_by,
+            parent: m.parent_run_id,
             scope: m.scope,
             subject: m.subject,
             created_at: m.created_at,
             finished_at: m.finished_at,
         }
+    }
+}
+
+impl AgentTask {
+    /// The run's result as a typed value, for an agent that answers in JSON
+    /// (see [`Agent::response_schema`](crate::agui::agent::Agent::response_schema)).
+    /// Tolerates a Markdown code fence or prose around the JSON, which models
+    /// add even when asked not to.
+    ///
+    /// # Errors
+    /// If the task has no result, or no JSON value in it parses as `T`.
+    pub fn output<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        let text = self
+            .result
+            .as_deref()
+            .ok_or_else(|| crate::Error::string("the task has no result"))?;
+        if let Ok(value) = serde_json::from_str(text.trim()) {
+            return Ok(value);
+        }
+        // The outermost JSON object or array in the text.
+        let start = text.find(['{', '[']);
+        let end = text.rfind(['}', ']']);
+        match (start, end) {
+            (Some(start), Some(end)) if end > start => serde_json::from_str(&text[start..=end])
+                .map_err(|e| {
+                    crate::Error::Message(format!(
+                        "the task's result is not the expected JSON: {e}"
+                    ))
+                }),
+            _ => Err(crate::Error::string("the task's result contains no JSON")),
+        }
+    }
+}
+
+/// Wait for a run to settle and return its task: the way to consume a run
+/// started without a client attached. Polls the task record, so it works from
+/// any node, whichever node executes the run.
+///
+/// Returns the task as soon as it is terminal **or paused for input** — check
+/// [`AgentTask::state`].
+///
+/// # Errors
+/// [`Error::NotFound`](crate::Error::NotFound) if the run has no task; an error
+/// if it has not settled within `timeout` (the run itself is left running —
+/// [`request_cancel`] stops it).
+pub async fn wait(db: &DatabaseConnection, run_id: &str, timeout: Duration) -> Result<AgentTask> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut pause = Duration::from_millis(100);
+    loop {
+        let task = get(db, run_id).await?.ok_or(crate::Error::NotFound)?;
+        if task.state.is_settled() {
+            return Ok(task);
+        }
+        if tokio::time::Instant::now() + pause > deadline {
+            return Err(crate::Error::Message(format!(
+                "run {run_id} did not settle within {timeout:?}"
+            )));
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(1));
     }
 }
 
@@ -258,6 +321,8 @@ pub struct NewTask {
     /// The run answers an interrupt: the conversation's `input_required` tasks
     /// are closed and point at this run through `resumed_by`.
     pub resumes: bool,
+    /// The run that delegated this one, when it runs a subagent.
+    pub parent: Option<String>,
 }
 
 async fn find_row(db: &DatabaseConnection, run_id: &str) -> Result<Option<agent_runs::Model>> {
@@ -334,6 +399,7 @@ pub async fn submit(db: &DatabaseConnection, new: NewTask) -> Result<AgentTask> 
     am.agent_id = Set(new.agent);
     am.scope = Set(new.scope);
     am.subject = Set(new.subject);
+    am.parent_run_id = Set(new.parent);
     am.result = Set(None);
     am.error = Set(None);
     am.interrupt = Set(None);
@@ -343,12 +409,41 @@ pub async fn submit(db: &DatabaseConnection, new: NewTask) -> Result<AgentTask> 
     get(db, &new.run_id).await?.ok_or(crate::Error::NotFound)
 }
 
+/// The conversation's run that is paused on an interrupt, if any.
+///
+/// # Errors
+/// Propagates DB errors.
+pub async fn paused(db: &DatabaseConnection, conversation_id: i32) -> Result<Option<AgentTask>> {
+    Ok(agent_runs::Entity::find()
+        .filter(agent_runs::Column::ConversationId.eq(conversation_id))
+        .filter(agent_runs::Column::Status.eq(TaskState::InputRequired.as_stored()))
+        .order_by_desc(agent_runs::Column::Id)
+        .one(db)
+        .await?
+        .map(AgentTask::from))
+}
+
 /// Look up a run's task.
 ///
 /// # Errors
 /// Propagates DB errors.
 pub async fn get(db: &DatabaseConnection, run_id: &str) -> Result<Option<AgentTask>> {
     Ok(find_row(db, run_id).await?.map(Into::into))
+}
+
+/// The runs `run_id` delegated to subagents, oldest first.
+///
+/// # Errors
+/// Propagates DB errors.
+pub async fn children(db: &DatabaseConnection, run_id: &str) -> Result<Vec<AgentTask>> {
+    Ok(agent_runs::Entity::find()
+        .filter(agent_runs::Column::ParentRunId.eq(run_id))
+        .order_by_asc(agent_runs::Column::Id)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
 }
 
 /// Which tasks [`list`] returns. Every set field narrows the result.
@@ -832,6 +927,7 @@ pub(crate) mod tests {
                 ("heartbeat_at", ColType::TimestampWithTimeZoneNull),
                 ("task_id", ColType::StringNull),
                 ("status_at", ColType::TimestampWithTimeZoneNull),
+                ("parent_run_id", ColType::StringNull),
             ],
             &[],
         )
@@ -1123,6 +1219,38 @@ pub(crate) mod tests {
         // Settled and unknown runs hold nothing.
         assert!(expire_if_stale(&db, "gone").await.unwrap());
         assert!(expire_if_stale(&db, "never-existed").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_settled_task_yields_a_typed_result() {
+        #[derive(serde::Deserialize, PartialEq, Debug)]
+        struct Rooms {
+            rooms: Vec<String>,
+        }
+        let db = db_with_run_tables().await;
+        submit(&db, new_task("job")).await.unwrap();
+        // Not settled yet: waiting gives up at the deadline, and says so.
+        assert!(wait(&db, "job", Duration::from_millis(150)).await.is_err());
+
+        // Models wrap JSON in prose and fences; the result is read through it.
+        let answer = "Here you go:\n```json\n{\"rooms\": [\"Kitchen\", \"Bath\"]}\n```";
+        record(&db, "job", &finished(RunOutcome::Success, None), answer)
+            .await
+            .unwrap();
+        let task = wait(&db, "job", Duration::from_secs(2)).await.unwrap();
+        assert_eq!(task.state, TaskState::Completed);
+        assert_eq!(
+            task.output::<Rooms>().unwrap(),
+            Rooms {
+                rooms: vec!["Kitchen".into(), "Bath".into()]
+            }
+        );
+        // The wrong shape is an error, not a default.
+        assert!(task.output::<Vec<u32>>().is_err());
+        assert!(matches!(
+            wait(&db, "no-such-run", Duration::from_secs(1)).await,
+            Err(crate::Error::NotFound)
+        ));
     }
 
     #[tokio::test]

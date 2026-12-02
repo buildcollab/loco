@@ -178,6 +178,32 @@ pub trait Agent: Send + Sync {
         ""
     }
 
+    /// Whether `answerer` may answer an interrupt (approve or deny a tool call,
+    /// or reply to a question) of a run that `starter` started. The default
+    /// lets only the person who started the run answer it — a run nobody
+    /// identifiable started (a headless job) can be answered by anyone who can
+    /// reach it.
+    ///
+    /// An approval is consent to act on someone's behalf, so it is tied to a
+    /// person here rather than to whoever can send a message: another user, or
+    /// another agent talking to this one, cannot approve its writes. Override
+    /// to widen it (say, to a project's managers).
+    fn may_answer(&self, starter: Option<&str>, answerer: &Principal) -> bool {
+        match starter {
+            Some(starter) => answerer.subject.as_deref() == Some(starter),
+            None => true,
+        }
+    }
+
+    /// The other registered agents this agent may delegate to, by name. Each
+    /// becomes a tool the model can call with a task; the delegate then runs as
+    /// a run of its own — a fresh context, its own tools and limits, its own
+    /// task record linked to this one — and only its final answer comes back.
+    /// Defaults to none.
+    fn subagents(&self, _ctx: &AgentCtx<'_>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The skills this agent advertises. Defaults to a single skill built from
     /// its [`name`](Agent::name) and [`description`](Agent::description).
     fn skills(&self) -> Vec<Skill> {

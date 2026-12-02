@@ -197,6 +197,8 @@ pub mod agent_runs {
         pub task_id: Option<String>,
         /// When `status` last changed.
         pub status_at: Option<DateTimeWithTimeZone>,
+        /// The run that delegated this one to a subagent, if any.
+        pub parent_run_id: Option<String>,
         /// When the run was submitted.
         pub created_at: DateTimeWithTimeZone,
     }

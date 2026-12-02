@@ -25,6 +25,9 @@ pub(crate) struct Translator {
     /// Nothing of this run's text has been sent yet.
     first_chunk: bool,
     held: Option<String>,
+    /// Report each tool call as a status message (see
+    /// [`A2aOptions::show_tool_activity`](super::A2aOptions::show_tool_activity)).
+    tool_activity: bool,
     /// A `RUN_FINISHED` / `RUN_ERROR` has been translated.
     pub settled: bool,
 }
@@ -38,8 +41,16 @@ impl Translator {
             response_exists,
             first_chunk: true,
             held: None,
+            tool_activity: false,
             settled: false,
         }
+    }
+
+    /// Report tool calls to the caller (off by default: an agent is opaque).
+    #[must_use]
+    pub const fn with_tool_activity(mut self, on: bool) -> Self {
+        self.tool_activity = on;
+        self
     }
 
     fn status(&self, state: A2aState, message: Option<Message>) -> StreamResponse {
@@ -108,6 +119,9 @@ impl Translator {
                 ..
             } => {
                 self.flush(false, &mut out);
+                if !self.tool_activity {
+                    return out;
+                }
                 let message = Message {
                     context_id: Some(self.context_id.clone()),
                     task_id: Some(self.task_id.clone()),

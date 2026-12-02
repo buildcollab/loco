@@ -115,6 +115,10 @@ pub enum ToolDecision {
     /// Route into the human-approval interrupt path regardless of the tool's
     /// [`ToolKind`]. `reason` is echoed as the interrupt reason.
     RequireApproval { reason: String },
+    /// Proceed without the approval gate, even for a write tool: policy has
+    /// already approved this call (see
+    /// [`PermissionRules::allow`](crate::agui::permissions::PermissionRules::allow)).
+    AllowUnprompted,
 }
 
 /// App-supplied per-call authorization for tool calls.
@@ -135,6 +139,12 @@ pub trait ToolAuthorizer: Send + Sync {
     /// An `Err` aborts the run (surfaced as `RUN_ERROR`); use [`ToolDecision::Deny`]
     /// for an ordinary, model-visible refusal.
     async fn authorize(&self, call: &ToolCallReq, kind: ToolKind) -> Result<ToolDecision>;
+
+    /// Whether `tool` should be kept from the model altogether — not offered,
+    /// and refused if called anyway. Defaults to hiding nothing.
+    fn hides(&self, _tool: &str) -> bool {
+        false
+    }
 }
 
 /// A [`ToolAuthorizer`] that permits every call, preserving the behavior from
@@ -179,6 +189,9 @@ impl<T: ?Sized + ToolAuthorizer> ToolAuthorizer for Box<T> {
     async fn authorize(&self, call: &ToolCallReq, kind: ToolKind) -> Result<ToolDecision> {
         (**self).authorize(call, kind).await
     }
+    fn hides(&self, tool: &str) -> bool {
+        (**self).hides(tool)
+    }
 }
 
 /// Forwarding impl so `Arc<dyn ToolAuthorizer>` (the form an app hands the
@@ -187,6 +200,9 @@ impl<T: ?Sized + ToolAuthorizer> ToolAuthorizer for Box<T> {
 impl<T: ?Sized + ToolAuthorizer> ToolAuthorizer for Arc<T> {
     async fn authorize(&self, call: &ToolCallReq, kind: ToolKind) -> Result<ToolDecision> {
         (**self).authorize(call, kind).await
+    }
+    fn hides(&self, tool: &str) -> bool {
+        (**self).hides(tool)
     }
 }
 
@@ -748,7 +764,9 @@ where
                     }
                     // An approved call is already past its approval gate, so treat a
                     // repeated `RequireApproval` as an allow rather than looping.
-                    ToolDecision::Allow | ToolDecision::RequireApproval { .. } => {
+                    ToolDecision::Allow
+                    | ToolDecision::AllowUnprompted
+                    | ToolDecision::RequireApproval { .. } => {
                         params.hooks.before_tool(&ctx, &call).await?;
                         let (s, r) = execute_and_record(
                             &exec,
@@ -1057,6 +1075,8 @@ where
                         }
                         // Force the human-approval path regardless of ToolKind.
                         ToolDecision::RequireApproval { reason } => Some(reason),
+                        // Policy approved it: no gate, even for a write.
+                        ToolDecision::AllowUnprompted => None,
                         // Allowed: fall back to the built-in write/approval gate.
                         ToolDecision::Allow => {
                             if kind == ToolKind::Write && !params.auto_approve {

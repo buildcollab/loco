@@ -126,6 +126,10 @@ pub struct A2aOptions {
     /// Also serve this agent's card at the origin's own
     /// `/.well-known/agent-card.json`, for clients that discover by domain.
     pub default_agent: Option<String>,
+    /// Tell callers which tools the agent uses as it works. Default `false`:
+    /// to another agent this one is opaque — it sees the task's state, its
+    /// answer and its artifacts, not how the work was done.
+    pub tool_activity: bool,
 }
 
 impl A2aOptions {
@@ -141,7 +145,16 @@ impl A2aOptions {
             provider: None,
             scope: Arc::new(NoScope),
             default_agent: None,
+            tool_activity: false,
         }
+    }
+
+    /// Report each tool call to callers as a status message (with a
+    /// `toolCall` metadata entry). Off by default.
+    #[must_use]
+    pub const fn show_tool_activity(mut self) -> Self {
+        self.tool_activity = true;
+        self
     }
 
     /// Tenant callers with `scope`.
@@ -197,8 +210,10 @@ pub fn handler(
     let card = registry
         .get(agent)
         .map(|a| agent_card(a.as_ref(), &opts.agent_url(agent), opts));
-    let mut inner =
-        DefaultRequestHandler::new(A2aExecutor::new(ctx, registry.clone()), store.clone());
+    let mut inner = DefaultRequestHandler::new(
+        A2aExecutor::new(ctx, registry.clone()).with_tool_activity(opts.tool_activity),
+        store.clone(),
+    );
     // The handler manages push configurations but is given nothing to deliver
     // to: delivery belongs to the run's lifecycle (see `push`).
     let push = opts
@@ -210,7 +225,7 @@ pub fn handler(
     if let Some(card) = card {
         inner = inner.with_capabilities(card.capabilities);
     }
-    A2aHandler::new(inner, store, ctx.clone(), push)
+    A2aHandler::new(inner, store, ctx.clone(), push, opts.tool_activity)
 }
 
 /// An axum router serving every agent in `registry` over A2A. Merge it into

@@ -159,6 +159,8 @@ impl MigrationTrait for Migration {
                 // subscriber is sent), and the sequence number it covers.
                 ("last_seq", ColType::BigIntegerWithDefault(0)),
                 ("snapshot", ColType::JsonBinaryNull),
+                // The run that delegated this one to a subagent, if any.
+                ("parent_run_id", ColType::StringNull),
                 ("agent_id", ColType::StringNull),
                 ("scope", ColType::JsonBinaryNull),
                 ("subject", ColType::StringNull),

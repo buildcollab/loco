@@ -943,6 +943,7 @@ async fn webhooks_fire_from_the_run_not_from_the_request() {
             resume: Vec::new(),
         },
         principal: Principal::default(),
+        ..Default::default()
     };
     crate::agui::worker::dispatch_run(&ctx, &registry, conv.id, args)
         .await
