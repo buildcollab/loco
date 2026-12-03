@@ -6,6 +6,9 @@ pub use axum::{
     routing::{delete, get, head, options, patch, post, put, trace},
 };
 pub use axum_extra::extract::cookie;
+// buildcollab: realtime cable (channel handlers take `bytes::Bytes`)
+#[cfg(feature = "cable")]
+pub use bytes;
 pub use chrono::NaiveDateTime as DateTime;
 #[cfg(feature = "mailer")]
 pub use include_dir::{include_dir, Dir};
@@ -81,6 +84,9 @@ pub use crate::{
     validation::{self, Validatable, ValidatorTrait},
     Result,
 };
+// buildcollab: realtime cable
+#[cfg(feature = "cable")]
+pub use crate::cable::{Cable, Channel, ChannelRegistry, PubSub};
 #[cfg(feature = "mailer")]
 pub use crate::{mailer, mailer::Mailer};
 // Only the trait: `deliver_later` needs it in scope at every call site. It has

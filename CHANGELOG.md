@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `cable` feature (and `cable_pg`, `cable_sqlt`, `cable_pgmq`, `cable_redis` backends, each implying `cable`): realtime pub/sub for WebSocket and SSE channels in `loco_rs::cable`. Adds `AppContext::cable` and `AppContextBuilder::cable`, the `Channel` trait and `ChannelRegistry`, `Hooks::register_channels`, a `cable:` config section, and the Axum `ws` feature, all behind `cable`. A Redis cable on `rediss://` uses the `redis_tls` feature like the Redis queue; cable installs no TLS provider of its own. See "Realtime channels with Cable".
+
 ## 1.4.0 - 2026-11-30
 
 ### Security

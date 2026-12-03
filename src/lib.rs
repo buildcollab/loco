@@ -32,6 +32,8 @@ mod tera;
 pub mod app;
 pub mod auth;
 pub mod boot;
+#[cfg(feature = "cable")]
+pub mod cable;
 pub mod cache;
 #[cfg(feature = "cli")]
 pub mod cli;

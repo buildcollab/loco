@@ -18,6 +18,9 @@ use dashmap::DashMap;
 
 #[cfg(feature = "mailer")]
 use crate::mailer::EmailSender;
+// buildcollab: realtime cable
+#[cfg(feature = "cable")]
+use crate::cable::{Cable, ChannelRegistry};
 
 use crate::{
     bgworker::{self, Queue},
@@ -265,6 +268,11 @@ pub struct AppContext {
     pub db: DatabaseConnection,
     /// Queue provider
     pub queue_provider: Option<Arc<bgworker::Queue>>,
+    /// Realtime pub/sub provider for WebSocket / SSE channels.
+    /// `None` when no `cable` section is configured.
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
+    pub cable: Option<Cable>,
     /// Configuration settings for the application
     pub config: Config,
     /// An optional email sender component that can be used to send email.
@@ -292,6 +300,8 @@ pub struct AppContextBuilder {
     db: DatabaseConnection,
     config: Config,
     queue_provider: Option<Arc<bgworker::Queue>>,
+    #[cfg(feature = "cable")]
+    cable: Option<Cable>,
     #[cfg(feature = "mailer")]
     mailer: Option<EmailSender>,
     storage: Option<Arc<Storage>>,
@@ -312,6 +322,8 @@ impl AppContext {
             db,
             config,
             queue_provider: None,
+            #[cfg(feature = "cable")]
+            cable: None,
             #[cfg(feature = "mailer")]
             mailer: None,
             storage: None,
@@ -327,6 +339,8 @@ impl AppContext {
             environment,
             config,
             queue_provider: None,
+            #[cfg(feature = "cable")]
+            cable: None,
             #[cfg(feature = "mailer")]
             mailer: None,
             storage: None,
@@ -362,6 +376,8 @@ impl AppContext {
             db: self.db,
             config: self.config,
             queue_provider: self.queue_provider,
+            #[cfg(feature = "cable")]
+            cable: self.cable,
             #[cfg(feature = "mailer")]
             mailer: self.mailer,
             storage: Some(self.storage),
@@ -375,6 +391,13 @@ impl AppContextBuilder {
     /// Set the background-queue provider (default: none).
     pub fn queue_provider(mut self, queue_provider: Arc<bgworker::Queue>) -> Self {
         self.queue_provider = Some(queue_provider);
+        self
+    }
+    /// Set the realtime cable provider (default: none).
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
+    pub fn cable(mut self, cable: Cable) -> Self {
+        self.cable = Some(cable);
         self
     }
     /// Set the email sender (default: none).
@@ -407,6 +430,8 @@ impl AppContextBuilder {
             #[cfg(feature = "with-db")]
             db: self.db,
             queue_provider: self.queue_provider,
+            #[cfg(feature = "cable")]
+            cable: self.cable,
             config: self.config,
             #[cfg(feature = "mailer")]
             mailer: self.mailer,
@@ -480,8 +505,9 @@ pub trait Hooks: Send {
     /// On a shutdown signal this runs [`Hooks::on_shutdown`], then ends the
     /// open streams of the shared store's
     /// [`Broadcaster`](crate::controller::turbo::Broadcaster), if any, so
-    /// connected browsers do not keep the server from stopping. An override
-    /// should do the same.
+    /// connected browsers do not keep the server from stopping, and (with the
+    /// `cable` feature) shuts the `Cable` down for the same reason. An
+    /// override should do the same.
     ///
     /// # Returns
     /// A Result indicating success () or an error if the server fails to start.
@@ -493,6 +519,12 @@ pub trait Hooks: Send {
             Box::pin(async move {
                 Self::on_shutdown(&ctx).await;
                 crate::controller::turbo::Broadcaster::shutdown_in(&ctx.shared_store);
+                // buildcollab: realtime cable. Ends open SSE / WebSocket
+                // streams and stops the polling backends.
+                #[cfg(feature = "cable")]
+                if let Some(cable) = &ctx.cable {
+                    cable.shutdown();
+                }
             }),
         )
         .await
@@ -568,6 +600,19 @@ pub trait Hooks: Send {
     /// Connects custom workers to the application using the provided
     /// [`Queue`] and [`AppContext`].
     async fn connect_workers(ctx: &AppContext, queue: &Queue) -> Result<()>;
+
+    /// Registers realtime cable channels (`Channel` implementations) into
+    /// the provided [`ChannelRegistry`]. Each entry is keyed by a stable
+    /// name used by the WS / SSE transports to look up the channel at
+    /// connection time.
+    ///
+    /// Default implementation is a no-op so apps that don't use cable
+    /// don't need to override.
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
+    async fn register_channels(_ctx: &AppContext, _registry: &mut ChannelRegistry) -> Result<()> {
+        Ok(())
+    }
 
     /// Registers custom tasks with the provided [`Tasks`] object.
     fn register_tasks(tasks: &mut Tasks);

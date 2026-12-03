@@ -48,6 +48,11 @@ A plain `loco-rs = "..."` dependency (no `default-features = false`) pulls in JW
 | `storage_azure` | off | `storage_opendal`, `opendal/services-azblob` | Azure Blob storage backend. |
 | `storage_gcp` | off | `storage_opendal`, `opendal/services-gcs` | Google Cloud Storage backend. |
 | `embedded_assets` | off | (empty — build-time flag) | Embeds the app's `assets/` directory into the compiled binary and swaps the view-engine's asset-loading path accordingly, instead of reading assets from disk at runtime. |
+| `cable` | off | `axum/ws` | Realtime pub/sub (`loco_rs::cable`) with WebSocket / SSE transports, `AppContext::cable`, `Hooks::register_channels` and the in-memory backend. See [Realtime channels with Cable](/docs/how-to/cable). |
+| `cable_pg` | off | `cable`, `with-db`, `db-postgres` | Postgres-polled cable backend. |
+| `cable_sqlt` | off | `cable`, `with-db`, `db-sqlite` | SQLite-polled cable backend. |
+| `cable_pgmq` | off | `cable`, `with-db`, `db-postgres`, `dep:pgmq` | Cable backend on the `pgmq` Postgres extension. |
+| `cable_redis` | off | `cable`, `dep:redis`, `redis/connection-manager` | Redis `PUBSUB` cable backend. Add `redis_tls` for `rediss://`. |
 
 Source: root `Cargo.toml:41-109`.
 

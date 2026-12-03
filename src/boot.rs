@@ -166,6 +166,11 @@ async fn await_shutdown_then_run_hook<H: Hooks>(
 ) {
     shutdown.await;
     H::on_shutdown(app_context).await;
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
+    if let Some(cable) = &app_context.cable {
+        cable.shutdown();
+    }
 }
 
 fn start_queue_worker(app_context: &AppContext, tags: Vec<String>) -> Result<JoinHandle<()>> {
@@ -422,6 +427,9 @@ pub async fn create_context<H: Hooks>(
     }
 
     let queue_provider = bgworker::create_queue_provider(&config).await?;
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
+    let cable = crate::cable::create_provider(&config).await?;
     #[cfg(feature = "with-db")]
     let cache = cache::create_cache_provider_with_db(&config, &db).await?;
     #[cfg(not(feature = "with-db"))]
@@ -432,6 +440,8 @@ pub async fn create_context<H: Hooks>(
         #[cfg(feature = "with-db")]
         db,
         queue_provider,
+        #[cfg(feature = "cable")]
+        cable,
         storage: storage.into(),
         cache,
         config,
@@ -502,6 +512,19 @@ pub async fn run_app<H: Hooks>(mode: &StartMode, app_context: AppContext) -> Res
 
     for initializer in &initializers {
         initializer.before_run(&app_context).await?;
+    }
+
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
+    {
+        let mut channel_registry = crate::cable::ChannelRegistry::new();
+        H::register_channels(&app_context, &mut channel_registry).await?;
+        if !channel_registry.is_empty() {
+            info!(
+                channels = ?channel_registry.names().collect::<Vec<_>>(),
+                "cable channels registered"
+            );
+        }
     }
 
     match mode {

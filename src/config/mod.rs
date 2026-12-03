@@ -32,6 +32,8 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 mod auth;
+#[cfg(feature = "cable")]
+mod cable;
 mod cache;
 mod database;
 mod logger;
@@ -44,6 +46,8 @@ mod template;
 mod webhooks;
 
 pub use auth::*;
+#[cfg(feature = "cable")]
+pub use cable::*;
 pub use cache::*;
 pub use database::*;
 pub use logger::*;
@@ -77,6 +81,12 @@ pub struct Config {
     #[serde(default)]
     pub storage: StorageConfig,
     pub queue: Option<QueueConfig>,
+    /// Realtime pub/sub ("cable") backend used by WebSocket / SSE channels.
+    /// When `None`, no cable provider is created and `AppContext.cable` is
+    /// `None`.
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
+    pub cable: Option<CableConfig>,
     pub auth: Option<Auth>,
     #[serde(default)]
     pub workers: Workers,
