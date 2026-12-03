@@ -1,4 +1,7 @@
+#[cfg(feature = "with-db")]
+mod agent;
 mod anchors;
+mod channel;
 mod controller;
 mod deployment;
 #[cfg(feature = "with-db")]

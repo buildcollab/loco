@@ -1,0 +1,23 @@
+---
+source: loco-gen/tests/templates/channel.rs
+expression: "fs::read_to_string(src.join(\"channels/mod.rs\")).expect(\"channels/mod.rs missing\")"
+---
+//! Realtime cable channels (WebSocket / SSE). Add one with
+//! `cargo loco generate channel <name>`.
+//!
+//! Needs the `cable` feature (or a `cable_*` backend) on `loco-rs` and a
+//! `cable:` section in `config/*.yaml`.
+
+// Per-channel modules (added by the generator):
+// channels-mod-inject (do not remove)
+pub mod chat;
+
+use loco_rs::cable::ChannelRegistry;
+
+/// Registers every channel under its name. Called from
+/// `Hooks::register_channels`.
+#[allow(unused_variables)]
+pub fn register(registry: &mut ChannelRegistry) {
+    // channels-register-inject (do not remove)
+    registry.register("chat", chat::Chat::default());
+}

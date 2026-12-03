@@ -1,0 +1,15 @@
+---
+source: loco-gen/tests/templates/channel.rs
+expression: collect_messages(&gen_result)
+---
+* A channel `Chat` was added under `src/channels/`.
+
+Next steps:
+  1. Enable the `cable` feature (or a backend: `cable_pg`, `cable_sqlt`,
+     `cable_redis`, `cable_pgmq`) on loco-rs in Cargo.toml.
+  2. Add a `cable:` section to config/*.yaml, e.g. `cable: { kind: InMem }`.
+  3. Mount it on a route:
+       Routes::new().add(
+           "/cable/chat",
+           get(loco_rs::cable::transport::ws_handler::<crate::channels::chat::Chat>),
+       )

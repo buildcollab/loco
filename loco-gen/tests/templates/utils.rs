@@ -29,6 +29,19 @@ impl Hooks for App {
     }
 ";
 
+pub const APP_HOOKS: &str = r#"
+use loco_rs::prelude::*;
+
+pub struct App;
+
+#[async_trait]
+impl Hooks for App {
+    fn app_name() -> &'static str {
+        env!("CARGO_CRATE_NAME")
+    }
+}
+"#;
+
 pub const APP_TASK: &str = r"
 impl Hooks for App {
     #[allow(unused_variables)]

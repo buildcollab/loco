@@ -304,6 +304,23 @@ After running the migration, follow these steps to complete the process:
         #[clap(value_parser = parse_key_val::<String,String>)]
         fields: Vec<(String, String)>,
     },
+    #[cfg(feature = "with-db")]
+    /// Generate an AG-UI agent subsystem (migration + streaming chat controller)
+    #[command(after_help = format!("{}
+ $ cargo loco generate agent
+
+Scaffolds the `agents`, `agent_modes`, `conversations`, `messages`, \
+`tool_calls`, and `context_items` tables plus a controller that streams agent \
+responses over the AG-UI protocol using `loco_rs::agui` (enable the `agui` \
+feature on loco-rs).", "Examples:".bold().underline()))]
+    Agent {
+        /// Name / id of the agent to scaffold (e.g. `support`). The first run
+        /// also lays down the shared `src/agents/` module + migration.
+        name: String,
+        /// Generate without timestamps (`created_at`, `updated_at` columns)
+        #[arg(long, action)]
+        without_tz: bool,
+    },
     /// Generate a new controller with the given controller name, and test file.
     #[command(after_help = format!(
     "{}
@@ -350,6 +367,11 @@ After running the migration, follow these steps to complete the process:
     Scheduler {},
     /// Generate worker
     Worker {
+        /// Name of the thing to generate
+        name: String,
+    },
+    /// Generate a realtime cable channel (WebSocket / SSE)
+    Channel {
         /// Name of the thing to generate
         name: String,
     },
@@ -484,6 +506,11 @@ impl ComponentArg {
                     auth: !no_auth,
                 })
             }
+            #[cfg(feature = "with-db")]
+            Self::Agent { name, without_tz } => Ok(loco_gen::Component::Agent {
+                name,
+                with_tz: !without_tz,
+            }),
             Self::Controller {
                 name,
                 auth,
@@ -502,6 +529,7 @@ impl ComponentArg {
             Self::Task { name } => Ok(loco_gen::Component::Task { name }),
             Self::Scheduler {} => Ok(loco_gen::Component::Scheduler {}),
             Self::Worker { name } => Ok(loco_gen::Component::Worker { name }),
+            Self::Channel { name } => Ok(loco_gen::Component::Channel { name }),
             Self::Mailer { name } => Ok(loco_gen::Component::Mailer { name }),
             Self::Notifier { name } => Ok(loco_gen::Component::Notifier { name }),
             Self::Data { name } => Ok(loco_gen::Component::Data { name }),

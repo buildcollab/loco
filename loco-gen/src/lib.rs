@@ -13,6 +13,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "with-db")]
+mod agent;
 pub mod column;
 #[cfg(feature = "with-db")]
 mod infer;
@@ -122,6 +124,13 @@ pub enum Component {
         /// sets this to `false` for `--no-auth`, which emits public routes.
         auth: bool,
     },
+    #[cfg(feature = "with-db")]
+    Agent {
+        /// Name / id of the agent to scaffold.
+        name: String,
+        /// Whether to include timestamps (`created_at`, `updated_at` columns)
+        with_tz: bool,
+    },
     Controller {
         /// Name of the thing to generate
         name: String,
@@ -140,6 +149,10 @@ pub enum Component {
     },
     Scheduler {},
     Worker {
+        /// Name of the thing to generate
+        name: String,
+    },
+    Channel {
         /// Name of the thing to generate
         name: String,
     },
@@ -217,6 +230,8 @@ pub fn generate(rrgen: &RRgen, component: Component, appinfo: &AppInfo) -> Resul
             with_tz,
             fields,
         } => migration::generate(rrgen, &name, with_tz, &fields, appinfo)?,
+        #[cfg(feature = "with-db")]
+        Component::Agent { name, with_tz } => agent::generate(rrgen, &name, with_tz, appinfo)?,
         Component::Controller {
             name,
             actions,
@@ -233,6 +248,10 @@ pub fn generate(rrgen: &RRgen, component: Component, appinfo: &AppInfo) -> Resul
         Component::Worker { name } => {
             let vars = json!({"name": name, "pkg_name": appinfo.app_name});
             render_template(rrgen, Path::new("worker"), &vars)?
+        }
+        Component::Channel { name } => {
+            let vars = json!({"name": name, "pkg_name": appinfo.app_name});
+            render_template(rrgen, Path::new("channel"), &vars)?
         }
         Component::Mailer { name } => {
             let vars = json!({ "name": name });

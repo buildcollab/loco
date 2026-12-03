@@ -1,0 +1,44 @@
+---
+source: loco-gen/tests/templates/channel.rs
+expression: "fs::read_to_string(src.join(\"channels/chat.rs\")).expect(\"channel file missing\")"
+---
+use loco_rs::prelude::*;
+
+/// `Chat` realtime channel.
+///
+/// Mount with:
+/// ```ignore
+/// Routes::new()
+///     .add(
+///         "/cable/chat",
+///         get(loco_rs::cable::transport::ws_handler::<crate::channels::chat::Chat>),
+///     )
+///     .add(
+///         "/cable/chat/sse",
+///         get(loco_rs::cable::transport::sse_handler::<crate::channels::chat::Chat>),
+///     )
+/// ```
+#[derive(Default)]
+pub struct Chat;
+
+#[async_trait]
+impl Channel for Chat {
+    /// Connection-time params parsed from the query string. Use
+    /// `serde_json::Value` if you don't want a typed shape.
+    type Params = serde_json::Value;
+
+    /// Return the topics this connection should stream from.
+    async fn subscribed(&self, _ctx: &AppContext, _params: Self::Params) -> Result<Vec<String>> {
+        Ok(vec!["chat".to_string()])
+    }
+
+    /// Optional inbound (client → server) hook. Defaults to dropping data.
+    async fn received(&self, _ctx: &AppContext, _data: bytes::Bytes) -> Result<()> {
+        Ok(())
+    }
+
+    /// Optional cleanup on disconnect.
+    async fn unsubscribed(&self, _ctx: &AppContext) -> Result<()> {
+        Ok(())
+    }
+}
