@@ -281,6 +281,15 @@ You can manage the jobs queue with the [Loco admin job project](https://github.c
 
 The job queue management feature provides a powerful and flexible way to handle the lifecycle of jobs in your application. It allows you to cancel, clean up, remove outdated jobs, export job details, and import jobs, ensuring efficient and organized job processing.
 
+## Agent runs as jobs
+
+With `agui.execution: worker`, each [AI agent](@/docs/processing/agents.md) run
+is enqueued as a job (`agui::worker::RunAgentJob`), so it survives a web-process
+restart and can be retried; a retried job never executes a run twice. Code
+already running inside a worker that needs an agent's answer should call
+`agui::worker::execute_job`, which runs the agent in place instead of enqueuing
+a second job and waiting for it.
+
 ## Features Overview
 
 - **Cancel Jobs**  

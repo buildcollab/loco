@@ -2,7 +2,7 @@
 title = "AI Agents (AG-UI)"
 description = ""
 date = 2026-07-04T00:00:00+00:00
-updated = 2026-07-04T00:00:00+00:00
+updated = 2026-12-03T00:00:00+00:00
 draft = false
 weight = 7
 sort_by = "weight"
@@ -15,16 +15,71 @@ top = false
 flair =[]
 +++
 
-Loco's `agui` module runs streaming LLM agents and exposes them to a frontend
-over the [AG-UI protocol](https://docs.ag-ui.com) using Server-Sent Events. It
-gives you a resumable, cancellable run loop with typed tools, lifecycle hooks,
-subagents, and per-call authorization — plus optional **durable execution** on
-the background-worker queue.
+Loco's `agui` module runs LLM agents. An agent can be talked to from a frontend
+over the [AG-UI protocol](https://docs.ag-ui.com) (Server-Sent Events), called
+by other agents over [A2A](https://a2a-protocol.org), or run by your own code as
+a job with a typed result. Whichever way it is started, it is the same run:
+resumable, cancellable, recorded, and — optionally — executed durably on the
+background-worker queue.
 
 The module is generic infrastructure with **zero business logic**: everything
 app-specific (which agents exist, their prompts, tools, and models) is declared
 in your app; the persistence, provider wiring, run hub, HTTP router, and worker
 all live in the framework.
+
+## How it fits together
+
+```text
+   who starts a run                 the run                      who follows it
+ ┌──────────────────────┐   ┌───────────────────────────┐   ┌──────────────────────┐
+ │ browser  POST /run   │   │ dispatch_run              │   │ browser   SSE stream │
+ │ A2A      SendMessage │──▶│  ├ one run per conversation│──▶│ A2A       task stream│
+ │ code     start_run / │   │  ├ task record (state)    │   │ webhook   push notify│
+ │          run_job     │   │  └ inline  or  worker job │   │ code      task::wait │
+ │ agent    delegation  │   │                           │   └──────────▲───────────┘
+ └──────────────────────┘   │ run loop                  │              │
+                            │  model ⇄ tools            │   live events over cable
+                            │  authorizer · hooks       │   + snapshot on the task
+                            │  guardrail · budget       │──────────────┘
+                            └─────────────┬─────────────┘
+                                          │ durable
+                     conversations · messages · agent_runs (tasks)
+                              artifacts · memories
+```
+
+Five ideas carry the design:
+
+- **An agent is a declaration.** Name, model, system prompt, tools, and the
+  policies around them (authorizer, guardrail, budget, response schema). No
+  loop to write. See [Declaring an agent](#declaring-an-agent).
+- **A run is one turn of one conversation**, and a conversation runs one thing
+  at a time. Every run has a **task**: a row saying what state it is in and
+  what it settled with. State is durable and correct on every node; see
+  [Tasks](#tasks-the-state-of-a-run).
+- **The stream is ephemeral.** Live events travel over the app's
+  [cable](@/docs/processing/cable.md); the task keeps a compacted snapshot for
+  anyone who joins late or reconnects. Nothing is stored per event. See
+  [Run hub](#run-hub-resumable--cancellable-streams).
+- **A run executes once, anywhere.** Inline in the web process, or as a job on
+  the [worker queue](@/docs/processing/workers.md), claimed with a lease so a
+  retried job cannot run it twice. See
+  [Durable execution](#durable-execution-background-workers).
+- **Permission is enforced by the runtime, not the prompt.** Tool calls pass an
+  authorizer; writes wait for a person unless a rule allows them; only the
+  person who started a run may approve for it. See
+  [Tools, hooks & authorization](#tools-hooks--authorization).
+
+Which entry point to use:
+
+| You want | Use |
+|---|---|
+| A chat UI talking to an agent | the [HTTP API](#http-api) (`POST /run`, SSE) |
+| Another system's agent to call yours | [A2A](#a2a-agent-to-agent) |
+| Your agent to call a remote agent | [`A2aSubagent`](#calling-a-remote-agent) |
+| One agent to hand work to another of yours | [delegation](#delegation-subagents-are-runs) |
+| A scheduled or triggered run nobody watches | [`start_run`](#headless-runs-no-client-attached) |
+| A typed answer for your code (classify, extract, draft) | [`run_job` / `execute_job`](#jobs-run-an-agent-and-take-its-typed-result) |
+| A fixed pipeline with no model deciding the order | [workflow agents](#building-blocks-for-richer-agents) |
 
 ## Enabling
 
@@ -806,5 +861,9 @@ needs:
 | Framework-owned entities             | `loco_rs::agui::entities`                   |
 | Provider / prompt factories          | `loco_rs::agui::service`                    |
 | HTTP router                          | `loco_rs::agui::controller`                 |
-| Durable worker                       | `loco_rs::agui::worker`                     |
+| Dispatch, jobs, durable worker       | `loco_rs::agui::worker`                     |
+| Task record (state of a run)         | `loco_rs::agui::task`                       |
+| Delegation (subagents as runs)       | `loco_rs::agui::delegate`                   |
+| Permission rules                     | `loco_rs::agui::permissions`                |
+| A2A server and client (`a2a` feature)| `loco_rs::agui::a2a`                        |
 | **Your agents** (prompt/tools/hooks) | `src/agents/`                              |
