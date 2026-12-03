@@ -47,6 +47,7 @@ This page is a dictionary of every key Loco's configuration loader understands. 
 | `initializers` | `Option<Initializers>` (= `Option<BTreeMap<String, serde_json::Value>>`) | optional | `mod.rs:85`, type alias at `mod.rs:117` |
 | `settings` | `Option<serde_json::Value>` | optional — `#[serde(default)]` | `mod.rs:99-100`; free-form app settings, surfaced at `ctx.config.settings` |
 | `scheduler` | `Option<scheduler::Config>` | optional | `mod.rs:102`; struct owned by the scheduler area, not detailed here |
+| `telemetry` | `Telemetry` | optional — `#[serde(default)]`, export off | `telemetry.rs`; OTLP trace export (feature `otel`): `service_name`, `resource`, `traces.{enable, endpoint, protocol, headers, sample_ratio, timeout_ms}`. See [Monitor your app](/docs/how-to/monitoring#trace-export-otel-feature) |
 
 ## `auth`
 
@@ -157,6 +158,18 @@ server:
 | `server.ident` | `Option<String>` | optional | `server.rs:40`. When set, replaces the `Server` header value |
 | `server.middlewares` | `middleware::Config` | optional — `#[serde(default)]` | `server.rs:44`. Struct is owned by the middleware area; see the middleware catalog reference for every middleware's keys |
 | `server.middlewares.respond_to` | `Option<respond_to::Config>` | optional, disabled by default | `enable`, `extension` (default `false`), `prefix`, `sign_in_path`. Serves routes as JSON at `<path>.json` and under `prefix`; see [Respond in multiple formats](/docs/how-to/respond-formats) |
+
+`server.monitoring` guards `/_metrics` and `/_server` (all keys optional):
+
+| Key | Default | Notes |
+|---|---|---|
+| `server.monitoring.http_metrics` | `true` | Install the request-metrics layer automatically |
+| `server.monitoring.queue_sample_interval_secs` | `15` | Queue depth sampler period; `0` disables it |
+| `server.monitoring.token` | none | Bearer token for `/_metrics` and `/_server`; empty or blank leaves them open |
+| `server.monitoring.metrics.enable` | `true` | `false` makes `/_metrics` answer 404 |
+| `server.monitoring.server_info.enable` | `true` | `false` makes `/_server` answer 404 |
+
+See [Monitor your app](/docs/how-to/monitoring#secure-the-endpoints).
 
 Forgery protection is one of those middlewares, off by default:
 
