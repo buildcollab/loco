@@ -101,7 +101,7 @@ Sometimes you want a controller without a generator scaffold — e.g. a small in
    }
    ```
 
-`AppRoutes::with_default_routes()` also mounts the built-in `/_ping`, `/_health`, `/_readiness` monitoring endpoints.
+`AppRoutes::with_default_routes()` also mounts the built-in `/_ping`, `/_health`, `/_readiness`, `/_server` and `/_metrics` monitoring endpoints. See [Monitor your app](/docs/how-to/monitoring).
 
 ## 4. Prefix a whole controller
 

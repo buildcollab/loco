@@ -46,10 +46,12 @@ pub mod hash;
 pub mod logger;
 #[cfg(feature = "mailer")]
 pub mod mailer;
+pub mod metrics;
 pub mod net;
 #[cfg(feature = "notifications")]
 pub mod notifications;
 pub mod scheduler;
+pub mod server_info;
 pub mod task;
 #[cfg(feature = "testing-core")]
 pub mod testing;

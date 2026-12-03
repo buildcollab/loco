@@ -42,6 +42,8 @@ Have a default implementation; override to change behavior.
 | `dump` | `#[cfg(feature = "with-db")] async fn dump(ctx: &AppContext, base: &Path) -> Result<()>` (`:593-596`) | Dumps every table to YAML fixtures under `base` via schema introspection (`db::dump_tables`). The counterpart to `seed`, backing `cargo loco db seed --dump`. Override it to dump specific entities with the typed, streaming `db::dump::<users::ActiveModel>(..)` instead, for full type fidelity and bounded memory. Only on the trait when `with-db` is enabled. |
 | `on_shutdown` | `async fn on_shutdown(_ctx: &AppContext)` (`:442`) | No-op. |
 | `register_channels` | `#[cfg(feature = "cable")] fn register_channels(_registry: &mut ChannelRegistry)` | Does nothing. Register your cable channels here. Only on the trait when the `cable` feature is enabled. |
+| `server_info_extras` | `fn server_info_extras(_ctx: &AppContext) -> serde_json::Value` | Returns `null`. Whatever you return appears under `custom` in the `/_server` manifest. |
+| `metrics` | `fn metrics(_ctx: &AppContext) -> String` | Returns an empty string. Prometheus text appended to `/_metrics` on every scrape. |
 
 ## Override points
 

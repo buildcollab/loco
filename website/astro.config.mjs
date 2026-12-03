@@ -136,6 +136,7 @@ export default defineConfig({
                 { slug: 'docs/how-to/build-a-spa' },
                 { slug: 'docs/how-to/websockets' },
                 { slug: 'docs/how-to/cable' },
+                { slug: 'docs/how-to/monitoring' },
               ],
             },
             {

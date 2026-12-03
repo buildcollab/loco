@@ -4,6 +4,8 @@
 
 ### Added
 
+- `/_server` and `/_metrics` monitoring endpoints, mounted by default next to `/_ping`, `/_health` and `/_readiness`. `/_server` returns a JSON manifest: application name and version, environment, the registered routes, and build metadata captured by `build.rs` (`loco-rs` version, `rustc` version, profile, target). `/_metrics` returns Prometheus text with `loco_build_info`, `loco_routes_total`, `loco_uptime_seconds` and `loco_start_time_seconds`. Override the new `Hooks::server_info_extras` and `Hooks::metrics` to add your own fields and metrics. `loco_rs::metrics::http` (request count, latency histogram, in-flight gauge) and `loco_rs::metrics::runtime` (Tokio runtime gauges) are dependency-free helpers for `Hooks::metrics`. **Both endpoints are unauthenticated and `/_server` lists every route**; restrict them at your proxy if that is not acceptable. See "Monitor your app".
+
 - `cable` feature (and `cable_pg`, `cable_sqlt`, `cable_pgmq`, `cable_redis` backends, each implying `cable`): realtime pub/sub for WebSocket and SSE channels in `loco_rs::cable`. Adds `AppContext::cable` and `AppContextBuilder::cable`, the `Channel` trait and `ChannelRegistry`, `Hooks::register_channels`, a `cable:` config section, and the Axum `ws` feature, all behind `cable`. A Redis cable on `rediss://` uses the `redis_tls` feature like the Redis queue; cable installs no TLS provider of its own. See "Realtime channels with Cable".
 
 ## 1.4.0 - 2026-11-30
