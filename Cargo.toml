@@ -171,8 +171,23 @@ cable_sqlt = ["cable", "with-db", "db-sqlite"]
 cable_pgmq = ["cable", "with-db", "db-postgres", "dep:pgmq"]
 # Native Redis `PUBSUB`. For `rediss://` also enable `redis_tls`, which brings
 # the same ring-based rustls as the Redis worker and cache; cable adds no TLS
-# provider of its own.
+# provider of its own, and installs ring as the process default only if none is.
 cable_redis = ["cable", "dep:redis", "redis/connection-manager"]
+# AG-UI streaming agent runtime (LLM agents over SSE). Off by default. Implies
+# `cable`: a multi-node run hub streams runs over the app's cable. `dep:rustls`
+# (ring) puts Loco's one TLS provider in the graph for the LLM client, which
+# selects none of its own (`src/tls_provider.rs` makes it the process default).
+agui = [
+    "cable",
+    "dep:reqwest013",
+    "dep:rustls",
+    "tokio/sync",
+    "tokio/rt",
+    "tokio/macros",
+    "tokio/time",
+]
+# A2A (Agent2Agent) protocol interface for `agui` agents, built on a2a-rs.
+a2a = ["agui", "with-db", "auth", "dep:a2a", "dep:a2a-server", "dep:a2a-client"]
 # OpenTelemetry metrics bridged from `tracing`, exported for Prometheus on
 # `/_metrics`. Off by default; `metrics::http` / `metrics::runtime` need no
 # feature.
@@ -317,6 +332,18 @@ notify = "8.1.0"
 
 # --- buildcollab fork additions ---
 pgmq = { version = "0.33", optional = true }
+a2a = { package = "a2a-lf", version = "0.4.3", optional = true }
+a2a-server = { package = "a2a-server-lf", version = "0.6.0", optional = true }
+a2a-client = { package = "a2a-client-lf", version = "0.3.0", optional = true }
+# agui's LLM provider client, renamed: upstream keeps reqwest 0.12 (ring) for
+# `auth_oauth` / `notifications`. `rustls-no-provider` (not `rustls`) so 0.13
+# does not select aws-lc-rs, a C build, next to the ring provider the rest of
+# Loco uses.
+reqwest013 = { package = "reqwest", version = "0.13.4", default-features = false, features = [
+    "rustls-no-provider",
+    "json",
+    "stream",
+], optional = true }
 opentelemetry = { version = "0.32.0", optional = true }
 opentelemetry_sdk = { version = "0.32.1", optional = true }
 opentelemetry-prometheus = { version = "0.32.0", optional = true }

@@ -31,6 +31,8 @@ pub fn test_config() -> Config {
         queue: None,
         #[cfg(feature = "cable")]
         cable: None,
+        #[cfg(feature = "agui")]
+        agui: None,
         auth: None,
         workers: config::Workers {
             mode: config::WorkerMode::ForegroundBlocking,

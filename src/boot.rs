@@ -166,7 +166,9 @@ async fn await_shutdown_then_run_hook<H: Hooks>(
 ) {
     shutdown.await;
     H::on_shutdown(app_context).await;
-    // buildcollab: realtime cable
+    // buildcollab: agent run streams, then cable
+    #[cfg(feature = "agui")]
+    crate::agui::shutdown(app_context);
     #[cfg(feature = "cable")]
     if let Some(cable) = &app_context.cable {
         cable.shutdown();

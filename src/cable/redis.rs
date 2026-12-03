@@ -31,6 +31,10 @@ pub struct RedisPubSub {
 
 impl RedisPubSub {
     pub async fn connect(cfg: &RedisCableConfig) -> Result<Arc<Self>> {
+        // `rediss://` resolves rustls' process-default provider: make it ring
+        // (what `redis_tls` compiles in) rather than leave it ambiguous.
+        #[cfg(feature = "redis_tls")]
+        crate::tls_provider::ensure_ring_provider();
         let client = Client::open(cfg.uri.as_str()).map_err(Error::wrap)?;
         let publisher = client.get_connection_manager().await.map_err(Error::wrap)?;
         Ok(Arc::new(Self {

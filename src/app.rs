@@ -567,8 +567,11 @@ pub trait Hooks: Send {
             Box::pin(async move {
                 Self::on_shutdown(&ctx).await;
                 crate::controller::turbo::Broadcaster::shutdown_in(&ctx.shared_store);
-                // buildcollab: realtime cable. Ends open SSE / WebSocket
-                // streams and stops the polling backends.
+                // buildcollab: end open agent run streams (before the cable
+                // they may be listening on), then the cable's SSE / WebSocket
+                // streams and polling backends.
+                #[cfg(feature = "agui")]
+                crate::agui::shutdown(&ctx);
                 #[cfg(feature = "cable")]
                 if let Some(cable) = &ctx.cable {
                     cable.shutdown();

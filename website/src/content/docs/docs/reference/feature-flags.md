@@ -53,6 +53,8 @@ A plain `loco-rs = "..."` dependency (no `default-features = false`) pulls in JW
 | `cable_sqlt` | off | `cable`, `with-db`, `db-sqlite` | SQLite-polled cable backend. |
 | `cable_pgmq` | off | `cable`, `with-db`, `db-postgres`, `dep:pgmq` | Cable backend on the `pgmq` Postgres extension. |
 | `cable_redis` | off | `cable`, `dep:redis`, `redis/connection-manager` | Redis `PUBSUB` cable backend. Add `redis_tls` for `rediss://`. |
+| `agui` | off | `cable`, `dep:reqwest013`, `dep:rustls`, `tokio/{sync,rt,macros,time}` | The agent runtime `loco_rs::agui`: agents, typed tools, permission rules, a resumable run hub, durable worker execution and `cargo loco generate agent`. Implies `cable`. See [AI agents](/docs/how-to/agents). |
+| `a2a` | off | `agui`, `with-db`, `auth`, `dep:a2a`, `dep:a2a-server`, `dep:a2a-client` | Serve agents over the A2A protocol and call remote A2A agents (`loco_rs::agui::a2a`). |
 | `otel` | off | `dep:opentelemetry`, `dep:opentelemetry_sdk`, `dep:opentelemetry-prometheus`, `dep:tracing-opentelemetry`, `dep:prometheus` | OpenTelemetry metrics: an SDK meter provider with a Prometheus pull exporter rendered on `/_metrics`, and a `tracing` layer that records `monotonic_counter.*` / `histogram.*` events. See [Monitor your app](/docs/how-to/monitoring). |
 
 Source: root `Cargo.toml:41-109`.

@@ -28,7 +28,11 @@ pub mod schema;
 #[cfg(all(feature = "db-sqlite", any(feature = "with-db", feature = "worker")))]
 pub(crate) mod sqlite_pragmas;
 mod tera;
+#[cfg(any(feature = "agui", feature = "redis_tls"))]
+mod tls_provider;
 
+#[cfg(feature = "agui")]
+pub mod agui;
 pub mod app;
 pub mod auth;
 pub mod boot;

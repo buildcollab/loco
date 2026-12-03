@@ -31,6 +31,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+#[cfg(feature = "agui")]
+mod agui;
 mod auth;
 #[cfg(feature = "cable")]
 mod cable;
@@ -45,6 +47,8 @@ mod storage;
 mod template;
 mod webhooks;
 
+#[cfg(feature = "agui")]
+pub use agui::*;
 pub use auth::*;
 #[cfg(feature = "cable")]
 pub use cable::*;
@@ -87,6 +91,12 @@ pub struct Config {
     // buildcollab: realtime cable
     #[cfg(feature = "cable")]
     pub cable: Option<CableConfig>,
+    /// AG-UI streaming agent runtime configuration (LLM provider + run hub).
+    /// `None` when unused.
+    // buildcollab: agui
+    #[cfg(feature = "agui")]
+    #[serde(default)]
+    pub agui: Option<AguiConfig>,
     pub auth: Option<Auth>,
     #[serde(default)]
     pub workers: Workers,
