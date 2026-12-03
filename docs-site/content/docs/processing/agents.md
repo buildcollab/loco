@@ -2,7 +2,7 @@
 title = "AI Agents (AG-UI)"
 description = ""
 date = 2026-07-04T00:00:00+00:00
-updated = 2026-07-04T00:00:00+00:00
+updated = 2026-12-03T00:00:00+00:00
 draft = false
 weight = 7
 sort_by = "weight"
@@ -15,16 +15,71 @@ top = false
 flair =[]
 +++
 
-Loco's `agui` module runs streaming LLM agents and exposes them to a frontend
-over the [AG-UI protocol](https://docs.ag-ui.com) using Server-Sent Events. It
-gives you a resumable, cancellable run loop with typed tools, lifecycle hooks,
-subagents, and per-call authorization — plus optional **durable execution** on
-the background-worker queue.
+Loco's `agui` module runs LLM agents. An agent can be talked to from a frontend
+over the [AG-UI protocol](https://docs.ag-ui.com) (Server-Sent Events), called
+by other agents over [A2A](https://a2a-protocol.org), or run by your own code as
+a job with a typed result. Whichever way it is started, it is the same run:
+resumable, cancellable, recorded, and — optionally — executed durably on the
+background-worker queue.
 
 The module is generic infrastructure with **zero business logic**: everything
 app-specific (which agents exist, their prompts, tools, and models) is declared
 in your app; the persistence, provider wiring, run hub, HTTP router, and worker
 all live in the framework.
+
+## How it fits together
+
+```text
+   who starts a run                 the run                      who follows it
+ ┌──────────────────────┐   ┌───────────────────────────┐   ┌──────────────────────┐
+ │ browser  POST /run   │   │ dispatch_run              │   │ browser   SSE stream │
+ │ A2A      SendMessage │──▶│  ├ one run per conversation│──▶│ A2A       task stream│
+ │ code     start_run / │   │  ├ task record (state)    │   │ webhook   push notify│
+ │          run_job     │   │  └ inline  or  worker job │   │ code      task::wait │
+ │ agent    delegation  │   │                           │   └──────────▲───────────┘
+ └──────────────────────┘   │ run loop                  │              │
+                            │  model ⇄ tools            │   live events over cable
+                            │  authorizer · hooks       │   + snapshot on the task
+                            │  guardrail · budget       │──────────────┘
+                            └─────────────┬─────────────┘
+                                          │ durable
+                     conversations · messages · agent_runs (tasks)
+                              artifacts · memories
+```
+
+Five ideas carry the design:
+
+- **An agent is a declaration.** Name, model, system prompt, tools, and the
+  policies around them (authorizer, guardrail, budget, response schema). No
+  loop to write. See [Declaring an agent](#declaring-an-agent).
+- **A run is one turn of one conversation**, and a conversation runs one thing
+  at a time. Every run has a **task**: a row saying what state it is in and
+  what it settled with. State is durable and correct on every node; see
+  [Tasks](#tasks-the-state-of-a-run).
+- **The stream is ephemeral.** Live events travel over the app's
+  [cable](@/docs/processing/cable.md); the task keeps a compacted snapshot for
+  anyone who joins late or reconnects. Nothing is stored per event. See
+  [Run hub](#run-hub-resumable--cancellable-streams).
+- **A run executes once, anywhere.** Inline in the web process, or as a job on
+  the [worker queue](@/docs/processing/workers.md), claimed with a lease so a
+  retried job cannot run it twice. See
+  [Durable execution](#durable-execution-background-workers).
+- **Permission is enforced by the runtime, not the prompt.** Tool calls pass an
+  authorizer; writes wait for a person unless a rule allows them; only the
+  person who started a run may approve for it. See
+  [Tools, hooks & authorization](#tools-hooks--authorization).
+
+Which entry point to use:
+
+| You want | Use |
+|---|---|
+| A chat UI talking to an agent | the [HTTP API](#http-api) (`POST /run`, SSE) |
+| Another system's agent to call yours | [A2A](#a2a-agent-to-agent) |
+| Your agent to call a remote agent | [`A2aSubagent`](#calling-a-remote-agent) |
+| One agent to hand work to another of yours | [delegation](#delegation-subagents-are-runs) |
+| A scheduled or triggered run nobody watches | [`start_run`](#headless-runs-no-client-attached) |
+| A typed answer for your code (classify, extract, draft) | [`run_job` / `execute_job`](#jobs-run-an-agent-and-take-its-typed-result) |
+| A fixed pipeline with no model deciding the order | [workflow agents](#building-blocks-for-richer-agents) |
 
 ## Enabling
 
@@ -185,61 +240,23 @@ Two properties fall out of this:
 
 ### Backends
 
-| `agui.hub` | Backend            | Scope                                                        |
-|------------|--------------------|-------------------------------------------------------------|
-| `in_mem`   | `InMemoryRunHub`   | Single process — a per-run buffer + broadcast. The default. |
-| `redis`    | `RedisRunHub`      | Multi-node — the event stream lives in Redis, off the database entirely. |
-| `postgres` | `DbRunHub`         | Multi-node — same, over Postgres.                           |
-| `cable`    | `DbRunHub` + cable | Multi-node — same log, with live delivery over the app's cable instead of polling. |
+| `agui.hub` | Backend          | Scope                                                        |
+|------------|------------------|--------------------------------------------------------------|
+| `in_mem`   | `InMemoryRunHub` | Single process — a per-run buffer + broadcast. The default.  |
+| `cable`    | `SharedRunHub`   | Multi-node — live events over the app's [cable](@/docs/processing/cable.md), a snapshot on the task record. |
 
-With a DB-backed hub any node can serve a reconnect, because the event log lives
-in the database rather than one process's memory. Sequence numbers continue from
-the log, so a run picked up again (a retried worker job, another node) appends
-rather than restarting at 1.
+(`postgres` and `redis` are accepted as older names for `cable`.)
 
-### Keeping the stream off the database: `redis`
+### How the multi-node hub works: durable state, ephemeral stream
 
-A run emits an event for every chunk of text the model streams. With the
-database kinds above that is a row per chunk, plus every open stream reading
-the table. `kind: redis` moves all of that to Redis:
-
-```yaml
-agui:
-  hub:
-    kind: redis
-    uri: "{{ get_env(name='REDIS_URL') }}"   # redis:// or rediss:// (TLS)
-```
-
-Each run's events go to a Redis Stream; a subscriber follows it with a blocking
-read, which is both the replay and the live tail, and a cancel is a key the
-node running the run watches. Streaming a run then does **no** database writes
-or reads. The database keeps what is durable: the task record (a handful of
-writes per run) and the conversation's messages.
-
-What that trades away: the Redis stream is a live buffer, not a record. It
-expires an hour after the run's last event, and if Redis loses it mid-run,
-clients following that run stop receiving events — the run itself still
-completes and its result is still stored. Subscribers and publishers reconnect
-by themselves after a dropped connection or a failover, resuming from the
-sequence number they had.
-
-Without `uri`, the URL of a Redis `cable:` is used; with neither, `redis` falls
-back to the database hub (which is all it was before it had a Redis backend).
-An app can also supply its own `RunHub` by inserting an `Arc<dyn RunHub>` into
-`ctx.shared_store`.
-
-### Live delivery on the database hub: cable or polling
-
-The log is what a subscription *replays* from. How a subscriber learns of *new*
-events depends on the hub kind:
-
-- **`postgres`**: subscribers poll the log every 250 ms and the node running a
-  run checks for a cancel every second. Needs nothing else.
-- **`cable`**: the hub also announces each event, cancel and finish on the
-  app's [cable](@/docs/processing/cable.md) (topic `agui:run:{run_id}`).
-  Subscribers wait for the announcement — which carries the event, so an
-  up-to-date subscriber does not read the log at all — and the node running a
-  run hears a cancel at once.
+A run emits an event for every chunk of text the model streams. Those events
+are **not stored one by one**. They are sent to subscribers over the app's
+cable as they happen — whichever backend `cable:` names (Redis, Postgres, ...).
+What is stored, on the run's task record, is a *snapshot*: the run so far,
+compacted (consecutive text chunks merged into one event), saved about once a
+second and whenever the run settles or calls a tool. Streaming a run therefore
+costs the database roughly one small write a second, however fast the model
+produces text.
 
 ```yaml
 agui:
@@ -247,19 +264,25 @@ agui:
     kind: cable
 cable:
   kind: Redis
-  uri: "{{ get_env(name='REDIS_URL') }}"
+  uri: "{{ get_env(name='REDIS_URL') }}"   # redis:// or rediss:// (TLS)
 ```
 
-Delivery over the cable is as prompt as the cable itself: immediate on `Redis`,
-but one `polling_interval_ms` on the `Postgres` / `Sqlite` cables, which are
-themselves polled tables. Keep that interval low (it defaults to 100 ms) before
-choosing `kind: cable` — with a cable polled every 2 s, events would arrive 2 s
-late. That is why this is a separate kind and not what `postgres` does.
+A subscriber is sent the snapshot, then the live events after it. If it joins
+late, reconnects, or misses an event, it is sent a `CUSTOM` event named
+`stream_reset` followed by the current snapshot: **what follows replaces its
+picture of the run in progress** instead of adding to it. A client must handle
+that event by discarding the run's partial text and tool calls and rebuilding
+them from the events that follow. In exchange, a client always converges on the
+truth, from any node, with no per-event log to keep.
 
-The cable only has to be fast, not reliable. A subscriber that misses an
-announcement, or gets one out of order, goes back to the log, and re-reads it
-every two seconds regardless. With the `Postgres` cable each event costs one
-extra insert (the announcement row); with `Redis`, one `PUBLISH`.
+Live delivery is as prompt as the cable: immediate on `Redis`; one
+`polling_interval_ms` on the `Postgres` / `Sqlite` cables, which are polled
+tables. With no `cable:` section at all, subscribers follow the snapshot alone —
+correct, but in steps of about half a second.
+
+Sequence numbers (the SSE `id:`) only grow, including across a run that is
+picked up again by another node. An app can supply its own `RunHub` by inserting
+an `Arc<dyn RunHub>` into `ctx.shared_store`.
 
 ## Tasks: the state of a run
 
@@ -342,10 +365,11 @@ settled run's id is refused (`409`, `run_already_settled`).
 > `heartbeat_at` and `status_at` (timestamptz); plus nullable `messages.run_id`
 > and `artifacts.task_id` (strings), and — for the A2A interface — an
 > `agent_push_configs` table (`task_id`, `config_id` strings, `config` JSONB).
+> Also add nullable `agent_runs.snapshot` (JSONB) and `agent_runs.parent_run_id` (string). The `agent_events` table is
+> no longer used and can be dropped once no older build is running.
 > Backfill `task_id = run_id` and `status_at = COALESCE(finished_at,
 > created_at)` on existing runs. New apps get
-> them from `cargo loco generate agent`, along with a unique index on
-> `agent_events (run_id, seq)`.
+> them from `cargo loco generate agent`.
 
 ## A2A: agent-to-agent
 
@@ -425,6 +449,13 @@ and artifacts); the answer is not pushed chunk by chunk. Each webhook is tried
 once per notification, with a 10-second timeout, and failures are logged.
 Webhook URLs that resolve into private or loopback networks are refused. A
 task's webhooks are deleted when it reaches a terminal state.
+
+### An agent is opaque to its callers
+
+An A2A caller sees a task's state, its answer and its artifacts — not how the
+work was done. Tool calls are not reported. To report them (a status message
+`Using tool …` with a `toolCall` metadata entry), mount with
+`A2aOptions::new(url).show_tool_activity()`.
 
 ### Calling a remote agent
 
@@ -558,6 +589,120 @@ DB-backed `agui.hub`.
 > worker picks the job up, not at enqueue time. The HTTP `POST /run` endpoint
 > and `start_run` behave identically here.
 
+### Jobs: run an agent and take its typed result
+
+When code — not a person — wants an agent's answer (classify this upload, draft
+that plan), use `run_job`. It starts a headless run, waits for it to settle and
+parses the answer into your type:
+
+```rust
+#[derive(serde::Deserialize)]
+struct Rooms { rooms: Vec<String> }
+
+let rooms: Rooms = loco_rs::agui::worker::run_job(
+    &ctx, &registry, "room_detector",
+    "List the rooms on this floor plan: …",
+    Principal::default(),
+    Some(json!({ "organization_id": 42 })),
+    std::time::Duration::from_secs(120),
+).await?;
+```
+
+Give the agent a `response_schema` so the answer is JSON by construction; the
+parser also accepts JSON wrapped in a code fence or surrounded by prose. A run
+that fails, is cancelled, pauses for input or outlives the timeout is an `Err`.
+The pieces are available separately: `task::wait(db, run_id, timeout)` blocks
+until a run settles (on any node), and `AgentTask::output::<T>()` parses a
+settled task's result.
+
+#### From a background worker: `execute_job`
+
+`run_job` dispatches its run like any other — with `agui.execution=worker` it
+enqueues a job and waits for a worker to take it. Code that is itself running in
+a background worker should call `worker::execute_job` instead (same arguments):
+it opens the conversation and task the same way, then drives the run **on the
+calling task**, so a worker never sits waiting on a job that only a worker could
+pick up. A run still going after `timeout` is cancelled. It runs on exactly the
+`ctx` it is given, so a caller can hand it a copy with a tenant's API key or a
+different `agui.provider.default_model`.
+
+A job agent usually needs no tools and must never pause for approval: give it an
+`authorizer` whose `hides` returns `true` for every tool, and nothing is offered
+to the model. Register job agents in a registry of their own if they should not
+appear at `GET agents` or be open for conversations.
+
+#### Inputs: images and files
+
+The input is the run's user message. To send more than text, build it with
+`multimodal_content(text, image_urls)` (images, as URLs or data URLs) or
+`content_parts(text, parts)` — any OpenAI-compatible content parts, forwarded to
+the provider as written, e.g. a PDF for OpenRouter:
+
+```rust
+let input = loco_rs::agui::content_parts(
+    "List the rooms on this floor plan.",
+    [json!({ "type": "file", "file": {
+        "filename": "plan.pdf",
+        "file_data": format!("data:application/pdf;base64,{b64}"),
+    } })],
+);
+```
+
+The message is stored in full on the conversation, attachments included. A model
+that cannot take a part refuses the request, and the run fails with the
+provider's error (`provider returned 400 …`).
+
+#### Request options and schema order
+
+- `Agent::extra_body` adds top-level fields to each of the agent's model
+  requests: `{"temperature": 0}`, or provider options such as OpenRouter's
+  `"plugins": [{"id": "file-parser", "pdf": {"engine": "native"}}]`. Fields the
+  runtime sets (`model`, `messages`, `tools`, `response_format`, streaming) are
+  not overridden.
+- Models tend to write an answer's fields in the order the schema lists them,
+  and a `serde_json::Value` sorts its keys. When the order matters, override
+  `Agent::response_schema_text` with the schema as JSON text; it is sent as
+  written.
+
+#### Testing a job offline
+
+Under `agui.provider.kind: stub`, put a `StubReplies` in the context's shared
+store and runs of the named agents answer with the canned text, so the code that
+parses a job's result can be tested without a model:
+
+```rust
+ctx.shared_store.insert(
+    loco_rs::agui::StubReplies::new().reply("room_reader", r#"{"rooms": ["Kitchen"]}"#),
+);
+```
+
+## Delegation: subagents are runs
+
+An agent names the other registered agents it may hand work to:
+
+```rust
+fn subagents(&self, _ctx: &AgentCtx<'_>) -> Vec<String> {
+    vec!["researcher".into(), "estimator".into()]
+}
+```
+
+Each becomes a tool the model can call with one string — the brief. The
+delegate then runs as **a run of its own**: a fresh conversation in the parent's
+tenancy scope, its own task record (`parent_run_id` points back; list them with
+`task::children`), its own stored transcript, executed inline or on the worker
+queue like any run. The parent gets back only the delegate's final answer, so a
+delegate's exploration never fills the parent's context.
+
+- A delegate starts with **only the brief** — none of the parent's history.
+  Write agents' prompts to put everything needed into the brief.
+- A delegate that fails is an error to the parent, not an answer.
+- A delegate that pauses for approval pauses the parent; answering the parent's
+  interrupt answers the delegate.
+- Cancelling the parent cancels its running delegates.
+- Delegation depth is capped (`delegate::MAX_DEPTH`, 3): at the cap a run is
+  simply not offered delegates. A delegate has `delegate::DELEGATE_TIMEOUT`
+  (15 minutes) to settle.
+
 ## Tools, hooks & authorization
 
 - **Tools** (`src/agents/<name>/tools.rs`) are typed: each declares a `ToolSpec`
@@ -571,6 +716,47 @@ DB-backed `agui.hub`.
 - **Authorization** runs *before* hooks: an agent's `authorizer` can deny a tool
   call or require human approval. Approval surfaces as an AG-UI interrupt; the
   client answers by POSTing a `resume` instruction to `/run`.
+
+### Permission rules
+
+`PermissionRules` is an authorizer built from three lists, checked in a fixed
+order — **deny, then ask, then allow** — with the first match deciding:
+
+```rust
+fn authorizer(&self, _ctx: &AgentCtx<'_>) -> Arc<dyn ToolAuthorizer> {
+    Arc::new(
+        PermissionRules::new()
+            .deny("delete_project")     // refused, and never offered to the model
+            .ask("send_*")              // always needs a person
+            .allow("create_task")       // routine write: runs without a prompt
+            .or_else(Arc::new(MyTenantChecks)), // everything else
+    )
+}
+```
+
+A pattern is a tool name or a prefix ending in `*`. A deny always beats an
+allow, so adding an allow can never open what a deny closed. A tool denied by
+its exact name is hidden: it is left out of what the model is offered. Calls no
+rule matches fall through to `or_else` (default: reads run, writes ask).
+`ToolDecision::AllowUnprompted` is the decision behind `allow` — an authorizer
+of your own can return it to skip the approval gate for a write.
+
+The rules are enforced by the runtime. Nothing in a prompt, a tool result or a
+message from another agent changes them.
+
+### Who may answer an interrupt
+
+An approval is consent to act for someone, so it is tied to a person. By default
+only the principal who **started** a run may answer its interrupt; anyone else
+gets `403 not_your_run` and the run stays paused for its owner. (A run with no
+identifiable starter — a headless job — can be answered by whoever can reach
+it.) Widen it per agent:
+
+```rust
+fn may_answer(&self, starter: Option<&str>, answerer: &Principal) -> bool {
+    starter == answerer.subject.as_deref() || answerer.scopes.iter().any(|s| s == "runs:approve")
+}
+```
 
 ## Tool context, artifacts, tenancy & tokens
 
@@ -638,14 +824,15 @@ needs:
 - **Deterministic workflows.** `SequentialAgent` / `ParallelAgent` / `LoopAgent`
   orchestrate child agents (pipe / fan-out / iterate) without an LLM in the loop.
 - **Structured output.** `Agent::response_schema` constrains the answer to a JSON
-  schema — reliable reports.
+  schema — reliable reports (`response_schema_text` to send it as written).
 - **Planning & thinking.** `Agent::planner` (see `react_planner()`) adds a
   plan-then-act directive; the model's reasoning streams as `THINKING_CONTENT`.
 - **Human-in-the-loop.** `ask_user` pauses for a clarifying answer;
   `suggest_followups` streams next-step prompts; long tools report progress via
   `ctx.progress()`.
-- **Vision.** `multimodal_content(text, image_urls)` stores a user turn as
-  image+text content for vision models.
+- **Vision and files.** `multimodal_content(text, image_urls)` stores a user turn
+  as image+text content for vision models; `content_parts(text, parts)` takes any
+  content parts (a PDF `file` part, for example).
 - **Eval.** `EvalCase` + `run_suite` assert on the trajectory (tools called +
   output) for regression tests.
 
@@ -674,5 +861,9 @@ needs:
 | Framework-owned entities             | `loco_rs::agui::entities`                   |
 | Provider / prompt factories          | `loco_rs::agui::service`                    |
 | HTTP router                          | `loco_rs::agui::controller`                 |
-| Durable worker                       | `loco_rs::agui::worker`                     |
+| Dispatch, jobs, durable worker       | `loco_rs::agui::worker`                     |
+| Task record (state of a run)         | `loco_rs::agui::task`                       |
+| Delegation (subagents as runs)       | `loco_rs::agui::delegate`                   |
+| Permission rules                     | `loco_rs::agui::permissions`                |
+| A2A server and client (`a2a` feature)| `loco_rs::agui::a2a`                        |
 | **Your agents** (prompt/tools/hooks) | `src/agents/`                              |

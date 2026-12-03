@@ -228,3 +228,11 @@ $ cargo test --test mod cable
 The Postgres / Redis tests connect to `LOCO_TEST_PG_URL` /
 `LOCO_TEST_REDIS_URL` (defaulting to a local instance) and skip cleanly if
 nothing is reachable.
+
+## Used by the agent runtime
+
+[AI agents](@/docs/processing/agents.md) stream over cable when
+`agui.hub.kind` is `cable`: each event of a run is one publish on
+`agui:run:{run_id}`, and a cancel is delivered the same way. Delivery is as
+prompt as the backend — immediate on `Redis`, one `polling_interval_ms` on the
+polled backends — so choose the cable backend with agent streaming in mind.

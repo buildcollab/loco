@@ -155,6 +155,7 @@ impl TaskStore for A2aTaskStore {
                 scope: conversation.scope,
                 subject: caller.and_then(|c| c.principal.subject),
                 resumes: false,
+                parent: None,
             },
         )
         .await

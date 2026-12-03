@@ -8,9 +8,9 @@
 //! When `agui.execution` is `worker`, the controller instead enqueues a
 //! [`RunAgentJob`] on the background-worker queue ([`crate::bgworker`]). A worker
 //! picks it up and drives the run through [`execute`], publishing to the
-//! (DB-backed) hub. Because the hub streams through the `agent_events` table,
-//! the web node that took the request keeps streaming to the client while a
-//! different node produces. The run is now durable: it survives a web-process
+//! (shared) hub. Because that hub carries events between nodes, the web node
+//! that took the request keeps streaming to the client while a different node
+//! produces. The run is now durable: it survives a web-process
 //! restart and can be retried by the queue.
 //!
 //! ## Wiring (generated into an app)
@@ -46,16 +46,19 @@ use super::agent::{AgentCtx, AgentRegistry, Principal};
 use super::artifact::builtin_artifact_tools;
 use super::context::{ArtifactStore, MemoryStore};
 use super::context_tool::builtin_context_tools;
+use super::delegate::{self, TaskSubagent};
 use super::entities::conversations;
 use super::hub::{run_hub, HubSink};
 use super::interact::builtin_interact_tools;
 use super::memory::builtin_memory_tools;
 use super::protocol::{AgentEvent, RunAgentInput, RunOutcome};
-use super::runtime::{resume, run_turn, ConversationStore, RunParams};
+use super::runtime::{
+    resume, resume_with_subagents, run_turn, run_turn_with_subagents, ConversationStore, RunParams,
+};
 use super::service;
 use super::state_tool::builtin_state_tools;
 use super::store::{DbArtifactStore, DbMemoryStore, DbStore};
-use super::subagent::CompositeToolExecutor;
+use super::subagent::{CompositeToolExecutor, SubagentRegistry};
 use super::task::{self, Claim, NewTask, TaskSink};
 use super::transport::EventSink;
 use crate::app::AppContext;
@@ -66,7 +69,7 @@ use crate::{Error, Result};
 /// The serializable payload identifying a run — the durable job body, and the
 /// argument shared by the inline and worker execution paths so both drive a run
 /// identically.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunArgs {
     /// Public id (`pid`) of the conversation the run belongs to.
     pub conversation_pid: String,
@@ -77,6 +80,40 @@ pub struct RunArgs {
     /// The authenticated principal, captured request-side (there is no request
     /// in a worker), so prompt assembly and authorization behave the same.
     pub principal: Principal,
+    /// The run that delegated this one to a subagent, if any.
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    /// How many delegations deep this run is (0 for a run a person or the app
+    /// started). Bounds how far agents can delegate to agents.
+    #[serde(default)]
+    pub depth: usize,
+}
+
+/// A run's tools, minus those its authorizer hides.
+struct Offered {
+    inner: CompositeToolExecutor,
+    authz: Arc<dyn super::runtime::ToolAuthorizer>,
+}
+
+#[async_trait::async_trait]
+impl super::runtime::ToolExecutor for Offered {
+    fn specs(&self) -> Vec<super::provider::ToolSpec> {
+        let mut specs = self.inner.specs();
+        specs.retain(|spec| !self.authz.hides(&spec.name));
+        specs
+    }
+
+    async fn execute(
+        &self,
+        ctx: &super::context::ToolContext,
+        name: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        if self.authz.hides(name) {
+            return Err(Error::string(&format!("unknown tool `{name}`")));
+        }
+        self.inner.execute(ctx, name, args).await
+    }
 }
 
 /// Persist the triggering user message for a fresh turn. A resume (which carries
@@ -276,11 +313,14 @@ async fn drive(
     let guardrail = agent.guardrail(&actx);
     let budget = agent.budget(&actx);
     let hooks = agent.hooks();
-    let mut provider = service::provider(ctx, &agent.model());
+    let mut provider = service::provider_for_agent(ctx, agent.name(), &agent.model());
     // Structured output: constrain the answer to the agent's response schema.
     // A no-op on providers without structured output (e.g. the stub).
-    if let Some(schema) = agent.response_schema(&actx) {
-        provider.set_response_format(schema);
+    if let Some(schema) = agent.response_schema_text(&actx) {
+        provider.set_response_format_text(&schema);
+    }
+    if let Some(extra) = agent.extra_body(&actx) {
+        provider.set_extra_body(extra);
     }
 
     // The run's tool context: app deps, principal, scope, token resolver, the
@@ -303,15 +343,17 @@ async fn drive(
 
     // The agent's own tools plus the framework's built-in artifact / context /
     // memory tools. App tools win on any name collision (first-registered wins).
-    let tools = Arc::new(
-        CompositeToolExecutor::default()
+    // Tools the authorizer hides are neither offered nor runnable.
+    let tools = Arc::new(Offered {
+        inner: CompositeToolExecutor::default()
             .with(agent.tools())
             .with(builtin_artifact_tools())
             .with(builtin_context_tools())
             .with(builtin_memory_tools())
             .with(builtin_state_tools())
             .with(builtin_interact_tools()),
-    );
+        authz: authz.clone(),
+    });
 
     // Auto-title a fresh conversation from its first user message (cheap
     // heuristic — no extra model call).
@@ -347,19 +389,70 @@ async fn drive(
         cancel,
     };
 
-    if let Some(item) = args.input.resume.first().cloned() {
-        resume(
-            &store,
-            tools,
-            &provider,
-            sink.as_ref(),
-            &params,
-            &authz,
-            &item,
-        )
-        .await
-    } else {
-        run_turn(&store, tools, &provider, sink.as_ref(), &params, &authz).await
+    // The agents this one may delegate to, each as a tool that runs the
+    // delegate as a run of its own. A run already `MAX_DEPTH` delegations deep
+    // gets none, which is what bounds agents delegating to agents.
+    let mut delegates = SubagentRegistry::default();
+    let mut delegating = false;
+    if args.depth < delegate::MAX_DEPTH {
+        let shared = Arc::new(registry.clone());
+        for name in agent.subagents(&actx) {
+            // An agent cannot delegate to itself or to an agent that is not
+            // registered.
+            let Some(target) = registry.get(&name).filter(|_| name != agent.name()) else {
+                continue;
+            };
+            delegates.register(TaskSubagent::new(
+                ctx,
+                shared.clone(),
+                &name,
+                target.description(),
+                args,
+                conversation.scope.clone(),
+            ));
+            delegating = true;
+        }
+    }
+
+    match (args.input.resume.first().cloned(), delegating) {
+        (Some(item), false) => {
+            resume(
+                &store,
+                tools,
+                &provider,
+                sink.as_ref(),
+                &params,
+                &authz,
+                &item,
+            )
+            .await
+        }
+        (Some(item), true) => {
+            resume_with_subagents(
+                &store,
+                tools,
+                &provider,
+                sink.as_ref(),
+                &params,
+                &authz,
+                &delegates,
+                &item,
+            )
+            .await
+        }
+        (None, false) => run_turn(&store, tools, &provider, sink.as_ref(), &params, &authz).await,
+        (None, true) => {
+            run_turn_with_subagents(
+                &store,
+                tools,
+                &provider,
+                sink.as_ref(),
+                &params,
+                &authz,
+                &delegates,
+            )
+            .await
+        }
     }
 }
 
@@ -399,6 +492,29 @@ pub async fn dispatch_run(
     conversation_id: i32,
     args: RunArgs,
 ) -> Result<()> {
+    dispatch(ctx, registry, conversation_id, args, Executor::Configured)
+        .await
+        .map(|_| ())
+}
+
+/// Who drives a dispatched run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Executor {
+    /// The executor `agui.execution` names: an in-process task, or the queue.
+    Configured,
+    /// The caller, on its own task ([`execute_job`]).
+    Caller,
+}
+
+/// [`dispatch_run`], handing the run to `executor`. With [`Executor::Caller`]
+/// it returns the run's cancellation token for the caller to [`execute`] with.
+async fn dispatch(
+    ctx: &AppContext,
+    registry: &Arc<AgentRegistry>,
+    conversation_id: i32,
+    args: RunArgs,
+    executor: Executor,
+) -> Result<Option<CancellationToken>> {
     let conversation = conversations::Entity::find_by_id(conversation_id)
         .one(&ctx.db)
         .await?
@@ -425,6 +541,25 @@ pub async fn dispatch_run(
             ),
         ));
     }
+    // Answering an interrupt is consent on someone's behalf: only a principal
+    // the agent accepts may give it. Checked before the paused run is closed,
+    // so a refused answer leaves it waiting for the right person.
+    if !args.input.resume.is_empty() {
+        if let Some(paused) = task::paused(&ctx.db, conversation.id).await? {
+            let allowed = registry
+                .get(&conversation.agent_id)
+                .is_none_or(|agent| agent.may_answer(paused.subject.as_deref(), &args.principal));
+            if !allowed {
+                return Err(Error::CustomError(
+                    axum::http::StatusCode::FORBIDDEN,
+                    crate::controller::ErrorDetail::new(
+                        "not_your_run",
+                        "only the person who started this run may answer it",
+                    ),
+                ));
+            }
+        }
+    }
     task::submit(
         &ctx.db,
         NewTask {
@@ -434,6 +569,7 @@ pub async fn dispatch_run(
             scope: conversation.scope,
             subject: args.principal.subject.clone(),
             resumes: !args.input.resume.is_empty(),
+            parent: args.parent_run_id.clone(),
         },
     )
     .await?;
@@ -473,7 +609,7 @@ pub async fn dispatch_run(
         .await?;
         return Err(run_in_progress());
     }
-    let started = start_claimed(ctx, registry, &args).await;
+    let started = start_claimed(ctx, registry, &args, executor).await;
     if let Err(err) = &started {
         // Nothing will execute this run: fail it and free the conversation.
         let _ = task::reject(&ctx.db, &args.run_id, &err.to_string()).await;
@@ -492,16 +628,21 @@ fn run_in_progress() -> Error {
     )
 }
 
-/// Register the run in the hub and hand it to the configured executor. The
+/// Register the run in the hub and hand it to `executor`; for
+/// [`Executor::Caller`], return the run's cancellation token instead. The
 /// caller holds the conversation's active-run slot.
 async fn start_claimed(
     ctx: &AppContext,
     registry: &Arc<AgentRegistry>,
     args: &RunArgs,
-) -> Result<()> {
+    executor: Executor,
+) -> Result<Option<CancellationToken>> {
     let args = args.clone();
     let hub = run_hub(ctx);
     let handle = hub.start(&args.run_id).await?;
+    if executor == Executor::Caller {
+        return Ok(Some(handle.cancel));
+    }
 
     let execution = ctx
         .config
@@ -528,7 +669,7 @@ async fn start_claimed(
             spawn_inline(ctx.clone(), registry.clone(), args, handle.cancel);
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// A headless run that was started: the new conversation's public id and the run
@@ -584,6 +725,20 @@ pub async fn start_run(
     principal: Principal,
     scope: Option<serde_json::Value>,
 ) -> Result<StartedRun> {
+    let (run, args) = open_run(ctx, registry, agent_id, message.into(), principal, scope).await?;
+    dispatch_run(ctx, registry, run.conversation_id, args).await?;
+    Ok(run)
+}
+
+/// Open a fresh conversation for `agent_id` and the arguments of its first run.
+async fn open_run(
+    ctx: &AppContext,
+    registry: &Arc<AgentRegistry>,
+    agent_id: &str,
+    message: String,
+    principal: Principal,
+    scope: Option<serde_json::Value>,
+) -> Result<(StartedRun, RunArgs)> {
     if registry.get(agent_id).is_none() {
         return Err(Error::NotFound);
     }
@@ -604,17 +759,126 @@ pub async fn start_run(
         run_id: run_id.clone(),
         input: RunAgentInput {
             run_id: None,
-            message: Some(message.into()),
+            message: Some(message),
             resume: Vec::new(),
         },
         principal,
+        ..Default::default()
     };
-    dispatch_run(ctx, registry, conversation.id, args).await?;
-    Ok(StartedRun {
+    let run = StartedRun {
         conversation_pid: pid.to_string(),
         run_id,
         conversation_id: conversation.id,
-    })
+    };
+    Ok((run, args))
+}
+
+/// Run an agent as a **job**: one input in, one typed result out, no client
+/// attached. Starts the run ([`start_run`], so it is queued or inline per
+/// `agui.execution`), waits for it to settle, and reads its result as `T`.
+///
+/// Declare the shape of the answer with
+/// [`Agent::response_schema`](super::agent::Agent::response_schema) so the
+/// model is constrained to it. For work the caller should not block on, call
+/// [`start_run`] and later [`task::wait`] / [`task::get`] with the run id.
+///
+/// ```rust,ignore
+/// #[derive(Deserialize)]
+/// struct Rooms { rooms: Vec<Room> }
+///
+/// let found: Rooms = run_job(&ctx, &registry, "room_reader", floor_plan_text,
+///     principal, scope, Duration::from_secs(120)).await?;
+/// ```
+///
+/// # Errors
+/// If the agent is unknown, the run fails, is canceled or rejected, pauses for
+/// input (a job has nobody to answer), does not settle within `timeout`, or its
+/// result is not a `T`. The error carries the run's own failure message.
+pub async fn run_job<T: serde::de::DeserializeOwned>(
+    ctx: &AppContext,
+    registry: &Arc<AgentRegistry>,
+    agent_id: &str,
+    input: impl Into<String>,
+    principal: Principal,
+    scope: Option<serde_json::Value>,
+    timeout: std::time::Duration,
+) -> Result<T> {
+    let run = start_run(ctx, registry, agent_id, input, principal, scope).await?;
+    let done = task::wait(&ctx.db, &run.run_id, timeout).await?;
+    job_output(agent_id, done)
+}
+
+/// A settled job's result as `T`, or its failure as an error.
+fn job_output<T: serde::de::DeserializeOwned>(agent_id: &str, done: task::AgentTask) -> Result<T> {
+    match done.state {
+        task::TaskState::Completed => done.output(),
+        state => Err(Error::Message(format!(
+            "agent job {agent_id} ended {state:?}: {}",
+            done.error.unwrap_or_default()
+        ))),
+    }
+}
+
+/// [`run_job`], with the run driven **on the calling task** whatever
+/// `agui.execution` says. It opens the conversation and task like any run (so
+/// the run is recorded, tenanted by `scope` and cancellable through the hub),
+/// then [`execute`]s it here and reads the result.
+///
+/// Use it from code that is itself running in a background worker: with
+/// `agui.execution=worker`, [`run_job`] would enqueue the run and block this
+/// worker until another one picks it up — with every worker busy that way, or
+/// a single worker, nothing ever would. It also runs the job on exactly the
+/// `ctx` given, so a caller can hand it a context with its own provider
+/// settings (a tenant's API key, a model).
+///
+/// A run still going after `timeout` is cancelled (mid-stream included) and
+/// is an `Err`.
+///
+/// # Errors
+/// As [`run_job`].
+pub async fn execute_job<T: serde::de::DeserializeOwned>(
+    ctx: &AppContext,
+    registry: &Arc<AgentRegistry>,
+    agent_id: &str,
+    input: impl Into<String>,
+    principal: Principal,
+    scope: Option<serde_json::Value>,
+    timeout: std::time::Duration,
+) -> Result<T> {
+    let (run, args) = open_run(ctx, registry, agent_id, input.into(), principal, scope).await?;
+    let cancel = dispatch(
+        ctx,
+        registry,
+        run.conversation_id,
+        args.clone(),
+        Executor::Caller,
+    )
+    .await?
+    .ok_or_else(|| Error::string("the run was not handed to the caller"))?;
+    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timer = AbortOnDrop(tokio::spawn({
+        let (cancel, timed_out) = (cancel.clone(), timed_out.clone());
+        async move {
+            tokio::time::sleep(timeout).await;
+            timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+            cancel.cancel();
+        }
+    }));
+    // A failure is recorded on the run's task, which is read below.
+    let _ = execute(ctx, registry, &args, cancel).await;
+    drop(timer);
+    let done = task::get(&ctx.db, &run.run_id)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if timed_out.load(std::sync::atomic::Ordering::SeqCst)
+        && done.state != task::TaskState::Completed
+    {
+        return Err(Error::Message(format!(
+            "run {} did not settle within {timeout:?}",
+            run.run_id
+        )));
+    }
+    job_output(agent_id, done)
 }
 
 /// The durable run job. Register one instance per process via
@@ -664,7 +928,7 @@ impl BackgroundWorker<RunArgs> for RunAgentJob {
 
 #[cfg(all(test, feature = "agui", feature = "with-db"))]
 pub(crate) mod tests {
-    use sea_orm::{EntityTrait, PaginatorTrait};
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
     use sea_orm_migration::SchemaManager;
 
     use super::{seed_turn, DbStore, RunAgentInput};
@@ -794,11 +1058,12 @@ pub(crate) mod tests {
         if let Some(db) = task::tests::postgres_schema().await {
             ctx.db = db;
         }
-        // With `AGUI_TEST_REDIS_URL` set, runs stream through the Redis hub.
-        #[cfg(any(feature = "cable_redis", feature = "bg_redis"))]
-        if let Some(url) = crate::agui::hub_redis::tests::redis_url() {
+        // With `AGUI_TEST_SHARED_HUB` set, runs stream through the multi-node
+        // hub (over the test cable) instead of the in-process one.
+        if std::env::var("AGUI_TEST_SHARED_HUB").is_ok() {
+            let cable = crate::agui::hub::test_cable().await;
             let hub: Arc<dyn crate::agui::hub::RunHub> = Arc::new(
-                crate::agui::hub_redis::tests::test_hub(ctx.db.clone(), &url),
+                crate::agui::hub::SharedRunHub::new(ctx.db.clone(), Some(cable)),
             );
             ctx.shared_store.insert(hub);
         }
@@ -808,7 +1073,7 @@ pub(crate) mod tests {
             execution: Default::default(),
         });
         let m = SchemaManager::new(&ctx.db);
-        let tables: [(&str, Vec<(&str, ColType)>); 9] = [
+        let tables: [(&str, Vec<(&str, ColType)>); 8] = [
             (
                 "agent_push_configs",
                 vec![
@@ -901,6 +1166,7 @@ pub(crate) mod tests {
                     ("status", ColType::String),
                     ("cancel_requested", ColType::BooleanWithDefault(false)),
                     ("last_seq", ColType::BigIntegerWithDefault(0)),
+                    ("snapshot", ColType::JsonBinaryNull),
                     ("agent_id", ColType::StringNull),
                     ("scope", ColType::JsonBinaryNull),
                     ("subject", ColType::StringNull),
@@ -912,15 +1178,7 @@ pub(crate) mod tests {
                     ("heartbeat_at", ColType::TimestampWithTimeZoneNull),
                     ("task_id", ColType::StringNull),
                     ("status_at", ColType::TimestampWithTimeZoneNull),
-                ],
-            ),
-            (
-                "agent_events",
-                vec![
-                    ("run_id", ColType::String),
-                    ("seq", ColType::BigInteger),
-                    ("name", ColType::String),
-                    ("payload", ColType::JsonBinaryNull),
+                    ("parent_run_id", ColType::StringNull),
                 ],
             ),
         ];
@@ -962,6 +1220,7 @@ pub(crate) mod tests {
                 subject: Some("user-1".to_string()),
                 ..Default::default()
             },
+            ..Default::default()
         };
         dispatch_run(ctx, registry, conv.id, args).await.unwrap();
         for _ in 0..200 {
@@ -1077,12 +1336,131 @@ pub(crate) mod tests {
         assert_eq!(closed.resumed_by.as_deref(), Some(resumed.id.as_str()));
     }
 
+    /// `Echo` under permission rules.
+    struct Ruled(crate::agui::PermissionRules);
+
+    #[async_trait::async_trait]
+    impl Agent for Ruled {
+        fn name(&self) -> &str {
+            "ruled"
+        }
+        fn model(&self) -> String {
+            "stub-model".to_string()
+        }
+        async fn system_prompt(&self, _ctx: &AgentCtx<'_>) -> crate::Result<String> {
+            Ok("You echo.".to_string())
+        }
+        fn tools(&self) -> Tools {
+            Tools::new()
+        }
+        fn authorizer(&self, _ctx: &AgentCtx<'_>) -> Arc<dyn crate::agui::runtime::ToolAuthorizer> {
+            Arc::new(self.0.clone())
+        }
+    }
+
+    /// The write tool the stub reaches for on a write intent: the one `Echo`
+    /// pauses on.
+    async fn stub_write_tool(ctx: &AppContext, registry: &Arc<AgentRegistry>) -> String {
+        let conv = conversation(ctx, "echo").await;
+        let paused = run_to_settled(ctx, registry, &conv, fresh("create a note")).await;
+        let interrupt = paused.interrupt.expect("pending interrupt");
+        interrupt["payload"]["tool_name"]
+            .as_str()
+            .or_else(|| interrupt["payload"]["name"].as_str())
+            .expect("the interrupt names its tool")
+            .to_string()
+    }
+
+    fn with_ruled(rules: crate::agui::PermissionRules) -> Arc<AgentRegistry> {
+        let mut registry = AgentRegistry::new();
+        registry.register(Echo);
+        registry.register(Ruled(rules));
+        Arc::new(registry)
+    }
+
+    #[tokio::test]
+    async fn an_allow_rule_lets_a_write_tool_run_without_asking() {
+        let (ctx, registry) = agent_app().await;
+        let tool = stub_write_tool(&ctx, &registry).await;
+        let registry = with_ruled(crate::agui::PermissionRules::new().allow(tool));
+        let conv = conversation(&ctx, "ruled").await;
+        let task = run_to_settled(&ctx, &registry, &conv, fresh("create a note")).await;
+        assert_eq!(task.state, TaskState::Completed);
+        assert!(task.interrupt.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_denied_tool_is_not_offered_to_the_model() {
+        let (ctx, registry) = agent_app().await;
+        let tool = stub_write_tool(&ctx, &registry).await;
+        let registry = with_ruled(crate::agui::PermissionRules::new().deny(tool.clone()));
+        let conv = conversation(&ctx, "ruled").await;
+        let task = run_to_settled(&ctx, &registry, &conv, fresh("create a note")).await;
+        // The stub reaches for the first write tool it is offered. Whatever it
+        // did, it was not the denied one.
+        if let Some(interrupt) = &task.interrupt {
+            assert!(!interrupt.to_string().contains(&tool), "{interrupt}");
+        }
+        let names = event_names(&ctx, &task.id).await;
+        assert!(!names.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_person_who_started_a_run_may_answer_it() {
+        let (ctx, registry) = agent_app().await;
+        let conv = conversation(&ctx, "echo").await;
+        let paused = run_to_settled(&ctx, &registry, &conv, fresh("create a note")).await;
+        let interrupt_id = paused.interrupt.clone().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let answer = |subject: &str| RunArgs {
+            conversation_pid: conv.pid.to_string(),
+            run_id: uuid::Uuid::new_v4().to_string(),
+            input: RunAgentInput {
+                run_id: None,
+                message: None,
+                resume: vec![ResumeItem {
+                    interrupt_id: interrupt_id.clone(),
+                    payload: ResumePayload {
+                        approved: true,
+                        input: None,
+                    },
+                }],
+            },
+            principal: Principal {
+                subject: Some(subject.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Someone else — another user, or an agent acting for one — is refused,
+        // and the run stays paused for its owner.
+        let err = dispatch_run(&ctx, &registry, conv.id, answer("user-2"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::CustomError(code, _) if *code == axum::http::StatusCode::FORBIDDEN),
+            "{err:?}"
+        );
+        let still = task::get(&ctx.db, &paused.id).await.unwrap().unwrap();
+        assert_eq!(still.state, TaskState::InputRequired);
+        assert!(still.interrupt.is_some());
+
+        // The starter (run_to_settled runs as user-1) may.
+        dispatch_run(&ctx, &registry, conv.id, answer("user-1"))
+            .await
+            .unwrap();
+    }
+
     fn run_args(conv: &conversations::Model, run_id: &str, message: &str) -> RunArgs {
         RunArgs {
             conversation_pid: conv.pid.to_string(),
             run_id: run_id.to_string(),
             input: fresh(message),
             principal: Principal::default(),
+            ..Default::default()
         }
     }
 
@@ -1157,6 +1535,113 @@ pub(crate) mod tests {
         let rows = messages::Entity::find().all(&ctx.db).await.unwrap();
         let roles: Vec<&str> = rows.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user", "assistant"]);
+    }
+
+    /// A job agent: a response schema, no tools.
+    struct Rooms;
+
+    #[async_trait::async_trait]
+    impl Agent for Rooms {
+        fn name(&self) -> &str {
+            "rooms"
+        }
+        fn model(&self) -> String {
+            "stub-model".to_string()
+        }
+        async fn system_prompt(&self, _ctx: &AgentCtx<'_>) -> crate::Result<String> {
+            Ok("You list rooms.".to_string())
+        }
+        fn tools(&self) -> Tools {
+            Tools::new()
+        }
+        fn response_schema(&self, _ctx: &AgentCtx<'_>) -> Option<serde_json::Value> {
+            Some(serde_json::json!({ "type": "object" }))
+        }
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct RoomList {
+        rooms: Vec<String>,
+    }
+
+    #[tokio::test]
+    async fn execute_job_runs_on_the_caller_and_returns_the_typed_result() {
+        let (mut ctx, _) = agent_app().await;
+        // Worker execution with no queue behind it: a run handed to the queue
+        // would never execute, so this only passes if the caller drives it.
+        if let Some(agui) = ctx.config.agui.as_mut() {
+            agui.execution = crate::config::ExecutionConfig::Worker;
+        }
+        ctx.config.workers.mode = crate::config::WorkerMode::BackgroundQueue;
+        ctx.shared_store
+            .insert(crate::agui::provider::StubReplies::new().reply(
+                "rooms",
+                "Here they are:\n```json\n{\"rooms\": [\"Bed 2\",  \"Kitchen\"]}\n```",
+            ));
+        let mut registry = AgentRegistry::new();
+        registry.register(Echo);
+        registry.register(Rooms);
+        let registry = Arc::new(registry);
+        let scope = serde_json::json!({ "organization_id": 7 });
+
+        let found: RoomList = super::execute_job(
+            &ctx,
+            &registry,
+            "rooms",
+            crate::agui::provider::multimodal_content(
+                "List the rooms.",
+                &["data:image/png;base64,AAAA".to_string()],
+            ),
+            Principal::default(),
+            Some(scope.clone()),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        // The canned reply arrives as written (whitespace inside strings kept).
+        assert_eq!(found.rooms, ["Bed 2", "Kitchen"]);
+
+        // The run is recorded like any other, in the given scope.
+        let conv = conversations::Entity::find()
+            .filter(conversations::Column::AgentId.eq("rooms"))
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.scope, Some(scope));
+        let rows = messages::Entity::find()
+            .filter(messages::Column::ConversationId.eq(conv.id))
+            .all(&ctx.db)
+            .await
+            .unwrap();
+        assert!(rows[0].content.as_deref().unwrap().contains("image_url"));
+
+        // Another agent still gets the stub's own reply.
+        let err = super::execute_job::<RoomList>(
+            &ctx,
+            &registry,
+            "echo",
+            "hello",
+            Principal::default(),
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no JSON"), "{err}");
+        // An unknown agent opens nothing.
+        let err = super::execute_job::<RoomList>(
+            &ctx,
+            &registry,
+            "ghost",
+            "hello",
+            Principal::default(),
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::Error::NotFound), "{err:?}");
     }
 
     #[tokio::test]

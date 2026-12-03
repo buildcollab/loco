@@ -22,7 +22,7 @@ pub type AguiEvent = AgentEvent;
 /// `Serialize` is derived so the input can ride on a durable
 /// [worker job](crate::agui::worker) payload when a run is handed off to the
 /// background queue.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunAgentInput {
     #[serde(default)]

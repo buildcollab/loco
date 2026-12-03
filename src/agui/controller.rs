@@ -357,6 +357,7 @@ async fn run(
         run_id: run_id.clone(),
         input,
         principal: principal.0,
+        ..Default::default()
     };
     dispatch_run(&ctx, &registry, conversation.id, args).await?;
 

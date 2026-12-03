@@ -178,6 +178,32 @@ pub trait Agent: Send + Sync {
         ""
     }
 
+    /// Whether `answerer` may answer an interrupt (approve or deny a tool call,
+    /// or reply to a question) of a run that `starter` started. The default
+    /// lets only the person who started the run answer it — a run nobody
+    /// identifiable started (a headless job) can be answered by anyone who can
+    /// reach it.
+    ///
+    /// An approval is consent to act on someone's behalf, so it is tied to a
+    /// person here rather than to whoever can send a message: another user, or
+    /// another agent talking to this one, cannot approve its writes. Override
+    /// to widen it (say, to a project's managers).
+    fn may_answer(&self, starter: Option<&str>, answerer: &Principal) -> bool {
+        match starter {
+            Some(starter) => answerer.subject.as_deref() == Some(starter),
+            None => true,
+        }
+    }
+
+    /// The other registered agents this agent may delegate to, by name. Each
+    /// becomes a tool the model can call with a task; the delegate then runs as
+    /// a run of its own — a fresh context, its own tools and limits, its own
+    /// task record linked to this one — and only its final answer comes back.
+    /// Defaults to none.
+    fn subagents(&self, _ctx: &AgentCtx<'_>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The skills this agent advertises. Defaults to a single skill built from
     /// its [`name`](Agent::name) and [`description`](Agent::description).
     fn skills(&self) -> Vec<Skill> {
@@ -203,6 +229,24 @@ pub trait Agent: Send + Sync {
     /// output). When set, the run sends it as the provider `response_format`, so
     /// the agent returns a validated JSON object — ideal for report generation.
     fn response_schema(&self, _ctx: &AgentCtx<'_>) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// [`response_schema`](Agent::response_schema) as JSON text, sent to the
+    /// model as written. Override this one instead when the order of the
+    /// schema's properties matters: models tend to write an answer's fields in
+    /// the order the schema lists them, and a `serde_json::Value` sorts its
+    /// keys. Defaults to `response_schema`, serialized.
+    fn response_schema_text(&self, ctx: &AgentCtx<'_>) -> Option<String> {
+        self.response_schema(ctx).map(|schema| schema.to_string())
+    }
+
+    /// Extra top-level fields sent with each of this agent's model requests,
+    /// as a JSON object — sampling (`{"temperature": 0}`) or provider options
+    /// (OpenRouter `plugins`). Fields the runtime sets itself (`model`,
+    /// `messages`, `tools`, `response_format`, streaming) are not overridden.
+    /// Defaults to none.
+    fn extra_body(&self, _ctx: &AgentCtx<'_>) -> Option<serde_json::Value> {
         None
     }
 

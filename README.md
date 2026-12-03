@@ -46,6 +46,8 @@ For a deeper dive into how Loco works, including detailed guides, examples, and 
 
 * `Realtime (Cable):` First-class WebSocket and SSE channels with a pluggable pub/sub backend (in-memory, Postgres, SQLite, Redis, or `pgmq`). Publish from anywhere — controllers, workers, tasks — and any subscribed client receives the payload.
 
+* `AI Agents:` Declare an agent — model, prompt, typed tools, permission rules — and Loco runs it: streamed to a frontend over AG-UI, callable by other agents over A2A, or run from your code as a job with a typed result. Runs are resumable, cancellable, recorded as tasks, and can execute durably on the background worker queue.
+
 * `Storage:` In Loco Storage, we facilitate working with files through multiple operations. Storage can be in-memory, on disk, or use cloud services such as AWS S3, GCP, and Azure.
 
 * `Cache:` Loco provides an cache layer to improve application performance by storing frequently accessed data.

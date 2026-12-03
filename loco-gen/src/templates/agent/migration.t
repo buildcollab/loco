@@ -151,9 +151,8 @@ impl MigrationTrait for Migration {
         .await?;
 
         // Runs: one row per run — its task record (state, result, pending
-        // interrupt, error; see `loco_rs::agui::task`) and the multi-node run
-        // hub's registry. The owning node polls `cancel_requested` to stop a
-        // run; `last_seq` is the newest event sequence number.
+        // interrupt, error; see `loco_rs::agui::task`). The node running a
+        // run watches `cancel_requested` to stop it.
         create_table(
             m,
             "agent_runs",
@@ -164,7 +163,12 @@ impl MigrationTrait for Migration {
                 ("conversation_id", ColType::IntegerNull),
                 ("status", ColType::String),
                 ("cancel_requested", ColType::BooleanWithDefault(false)),
+                // The run so far as a compacted list of its events (what a late
+                // subscriber is sent), and the sequence number it covers.
                 ("last_seq", ColType::BigIntegerWithDefault(0)),
+                ("snapshot", ColType::JsonBinaryNull),
+                // The run that delegated this one to a subagent, if any.
+                ("parent_run_id", ColType::StringNull),
                 ("agent_id", ColType::StringNull),
                 ("scope", ColType::JsonBinaryNull),
                 ("subject", ColType::StringNull),
@@ -236,34 +240,6 @@ impl MigrationTrait for Migration {
         )
         .await?;
 
-        // Run events (multi-node run hub replay): the ordered per-run event log.
-        // A reconnecting client replays `seq > since` from here, then tails live.
-        // `(run_id, seq)` is unique: a sequence number is assigned once.
-        create_table(
-            m,
-            "agent_events",
-            &[
-                ("id", ColType::PkAuto),
-                ("pid", ColType::UuidUniq),
-                ("run_id", ColType::String),
-                ("seq", ColType::BigInteger),
-                ("name", ColType::String),
-                ("payload", ColType::JsonBinaryNull),
-            ],
-            &[],
-        )
-        .await?;
-        m.create_index(
-            Index::create()
-                .name("idx_agent_events_run_seq")
-                .table(Alias::new("agent_events"))
-                .col(Alias::new("run_id"))
-                .col(Alias::new("seq"))
-                .unique()
-                .to_owned(),
-        )
-        .await?;
-
         // Postgres: GIN-index the JSONB `scope` columns. Tenant-scoped reads
         // filter conversations (and memories) by `scope` — an exact match by
         // default, or `scope @> {..}` containment (see `loco_rs::agui::scope`).
@@ -291,7 +267,6 @@ impl MigrationTrait for Migration {
 
     async fn down(&self, m: &SchemaManager) -> Result<(), DbErr> {
         drop_table(m, "agent_push_configs").await?;
-        drop_table(m, "agent_events").await?;
         drop_table(m, "agent_runs").await?;
         drop_table(m, "memories").await?;
         drop_table(m, "artifacts").await?;

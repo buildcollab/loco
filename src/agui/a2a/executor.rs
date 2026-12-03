@@ -43,6 +43,7 @@ type Events = mpsc::Sender<Result<StreamResponse, A2AError>>;
 pub struct A2aExecutor {
     ctx: AppContext,
     registry: Arc<AgentRegistry>,
+    tool_activity: bool,
 }
 
 impl A2aExecutor {
@@ -52,7 +53,15 @@ impl A2aExecutor {
         Self {
             ctx: ctx.clone(),
             registry,
+            tool_activity: false,
         }
+    }
+
+    /// Report tool calls to callers as status messages.
+    #[must_use]
+    pub const fn with_tool_activity(mut self, on: bool) -> Self {
+        self.tool_activity = on;
+        self
     }
 }
 
@@ -215,6 +224,7 @@ impl A2aExecutor {
             run_id: run_id.clone(),
             input,
             principal: principal_from_params(&self.ctx, &ec.service_params),
+            ..Default::default()
         };
         if let Err(err) = dispatch_run(&self.ctx, &self.registry, conversation.id, args).await {
             let reason = match &err {
@@ -252,7 +262,8 @@ impl A2aExecutor {
             return Ok(());
         }
 
-        let mut translator = Translator::new(&task_id, &context_id, &run_id, has_response);
+        let mut translator = Translator::new(&task_id, &context_id, &run_id, has_response)
+            .with_tool_activity(self.tool_activity);
         let mut events = run_hub(&self.ctx)
             .subscribe(&run_id, 0)
             .await
@@ -330,6 +341,7 @@ impl AgentExecutor for A2aExecutor {
         let this = Self {
             ctx: self.ctx.clone(),
             registry: self.registry.clone(),
+            tool_activity: self.tool_activity,
         };
         tokio::spawn(async move {
             if let Err(err) = this.run(ctx, &tx).await {
