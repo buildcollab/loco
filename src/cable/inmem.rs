@@ -71,15 +71,21 @@ impl super::PubSub for InMemPubSub {
                 }
             }
             // If this was the last subscriber, drop the topic to reclaim memory.
-            if let Some(entry) = inner.topics.get(&topic_owned) {
-                if entry.receiver_count() == 0 {
-                    drop(entry);
-                    inner.topics.remove(&topic_owned);
-                }
+            if let Some(entry) = inner.topics.get(&topic_owned)
+                && entry.receiver_count() == 0
+            {
+                drop(entry);
+                inner.topics.remove(&topic_owned);
             }
         });
 
         Ok(Subscription::new(forward_rx, ()))
+    }
+
+    fn shutdown(&self) {
+        // Dropping the senders closes every broadcast receiver; each
+        // forwarder task then ends and its subscription yields `None`.
+        self.inner.topics.clear();
     }
 }
 

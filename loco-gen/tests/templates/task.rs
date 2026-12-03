@@ -1,7 +1,7 @@
 use super::utils::APP_TASK;
 use insta::assert_snapshot;
+use loco_gen::RRgen;
 use loco_gen::{collect_messages, generate, AppInfo, Component};
-use rrgen::RRgen;
 use std::fs;
 
 macro_rules! configure_insta {
@@ -37,13 +37,14 @@ fn can_generate() {
         component,
         &AppInfo {
             app_name: "tester".to_string(),
+            working_dir: tree_fs.root.clone(),
         },
     )
     .expect("Failed to generate components");
 
     assert_eq!(
         collect_messages(&gen_result),
-        r"* A Task `Cleanup` was added successfully. Run with `cargo run task cleanup`.
+        r"* A Task `Cleanup` was added successfully. Run with `cargo loco task cleanup`.
 * Tests for task `Cleanup` was added successfully. Run `cargo test`.
 "
     );

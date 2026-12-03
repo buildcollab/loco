@@ -2,7 +2,7 @@
 //!
 //! Loco does not pull in a metrics backend of its own. Instead, the
 //! [`/_metrics`](crate::controller::monitoring::metrics) endpoint renders a
-//! small set of always-available runtime metrics in the
+//! set of always-available runtime metrics in the
 //! [Prometheus text exposition format][exposition] and appends whatever an
 //! application chooses to expose through
 //! [`Hooks::metrics`](crate::app::Hooks::metrics). This keeps the framework
@@ -16,39 +16,69 @@
 //! - `loco_uptime_seconds` — seconds since the server booted.
 //! - `loco_start_time_seconds` — unix timestamp of when the server booted.
 //!
-//! # Opt-in metric libraries
+//! # Automatic `loco_*` families
 //!
-//! Two dependency-free helpers are provided that an application can plug into
-//! its [`Hooks::metrics`](crate::app::Hooks::metrics) implementation:
+//! Beyond the core gauges, `/_metrics` renders the process-wide
+//! [registry](registry), which Loco's own instrumentation fills in:
 //!
-//! - [`http`] — HTTP request metrics (request counts, a latency histogram, and
-//!   an in-flight gauge) collected by a small Axum middleware.
-//! - [`runtime`] — Tokio runtime metrics (worker count, alive tasks, global
-//!   queue depth) read from the current runtime.
+//! | Family | Type | Labels | Source |
+//! |---|---|---|---|
+//! | `loco_http_requests_total` | counter | `method`, `path`, `status` | [`http`] |
+//! | `loco_http_request_duration_seconds` | histogram | `method`, `path` | [`http`] |
+//! | `loco_http_requests_in_flight` | gauge | | [`http`] |
+//! | `loco_runtime_{workers,alive_tasks,global_queue_depth}` | gauge | | [`runtime`] |
+//! | `loco_instance_info` | gauge | `instance` | [`instance`] |
+//! | `loco_db_pool_connections` | gauge | `pool`, `state` | [`db`] |
+//! | `loco_db_pool_max_connections` | gauge | `pool` | [`db`] |
+//! | `loco_queue_jobs` | gauge | `status` | [`queue`] (sampled) |
+//! | `loco_queue_oldest_queued_age_seconds` | gauge | | [`queue`] (sampled) |
+//! | `loco_queue_jobs_processed_total` | counter | `worker`, `outcome` | [`queue`] |
+//! | `loco_queue_job_duration_seconds` | histogram | `worker` | [`queue`] |
+//! | `loco_queue_job_wait_seconds` | histogram | `worker` | [`queue`] |
+//! | `loco_agui_*` | | | `agui` feature |
+//! | `loco_cable_*` | | | `cable` feature |
+//! | `loco_metrics_dropped_series_total` | counter | `family` | [`registry`] |
+//!
+//! `path` is the route template and `unmatched` for a request that matched no
+//! route. Every family is capped at 500 series (see [`registry`]).
+//!
+//! # Your own metrics
+//!
+//! Register families in the same registry and they are rendered, capped and
+//! labelled like Loco's own:
 //!
 //! ```rust,ignore
-//! // In your `App` `Hooks` implementation:
-//! async fn after_routes(router: AxumRouter, ctx: &AppContext) -> Result<AxumRouter> {
-//!     // Install the HTTP metrics collector + middleware.
-//!     let http = loco_rs::metrics::http::HttpMetrics::install(ctx);
-//!     Ok(router.layer(axum::middleware::from_fn_with_state(
-//!         http,
-//!         loco_rs::metrics::http::track,
-//!     )))
-//! }
+//! use std::sync::LazyLock;
+//! use loco_rs::metrics::registry::registry;
 //!
-//! fn metrics(ctx: &AppContext) -> String {
-//!     let mut out = loco_rs::metrics::http::render(ctx);
-//!     out.push_str(&loco_rs::metrics::runtime::render());
-//!     out
-//! }
+//! static ORDERS: LazyLock<std::sync::Arc<loco_rs::metrics::registry::Counter>> =
+//!     LazyLock::new(|| registry().counter("myapp_orders_total", "Orders placed.", &["tier"]));
+//!
+//! ORDERS.inc(&["pro"]);
 //! ```
+//!
+//! Or return Prometheus text from [`Hooks::metrics`](crate::app::Hooks::metrics),
+//! which is appended after the Loco families (a family Loco already emitted is
+//! dropped from that text, so a hook that still calls the old
+//! `http::render` / `runtime::render` helpers does not produce duplicates).
+//!
+//! # Access control
+//!
+//! `/_metrics` and `/_server` are guarded by `server.monitoring` (see
+//! [`crate::config::Monitoring`]): a bearer token, and per-endpoint enable
+//! switches.
 //!
 //! [exposition]: https://prometheus.io/docs/instrumenting/exposition_formats/
 
+#[cfg(feature = "agui")]
+pub mod agui;
+#[cfg(feature = "cable")]
+pub mod cable;
+pub mod db;
 pub mod http;
-#[cfg(feature = "otel")]
-pub mod otel;
+pub mod instance;
+pub mod queue;
+pub mod registry;
 pub mod runtime;
 
 use std::{
@@ -163,19 +193,17 @@ pub fn render(ctx: &AppContext) -> String {
         }
     }
 
-    // When the `otel` feature is enabled, append the OpenTelemetry-collected
-    // metrics (HTTP instruments, `tracing` metric events, and any application
-    // instruments on the global meter) rendered from the Prometheus registry.
-    #[cfg(feature = "otel")]
-    if let Some(text) = otel::render() {
-        if !text.trim().is_empty() {
-            out.push_str(text.trim_end());
-            out.push('\n');
-        }
-    }
+    out.push_str(&instance::render());
+    out.push_str(&runtime::render());
+    out.push_str(&db::render(ctx));
+    out.push_str(&registry::registry().render());
 
     if let Some(hook) = ctx.shared_store.get_ref::<MetricsHook>() {
-        let extra = (hook.0)(ctx);
+        // A hook that still renders the helpers Loco now emits itself would
+        // repeat their families, which Prometheus rejects. Keep only what the
+        // hook adds.
+        let known = family_names(&out);
+        let extra = filter_families(&(hook.0)(ctx), |name| !known.contains(name));
         if !extra.trim().is_empty() {
             out.push_str(extra.trim_end());
             out.push('\n');
@@ -183,4 +211,103 @@ pub fn render(ctx: &AppContext) -> String {
     }
 
     out
+}
+
+/// The metric family a line of exposition text belongs to, if it names one.
+/// `histogram_bases` holds the families declared `histogram`/`summary`, so
+/// `x_bucket`, `x_sum` and `x_count` map back to `x`.
+fn line_family<'a>(
+    line: &'a str,
+    histogram_bases: &std::collections::HashSet<&str>,
+) -> Option<&'a str> {
+    let line = line.trim_start();
+    if let Some(rest) = line
+        .strip_prefix("# HELP ")
+        .or_else(|| line.strip_prefix("# TYPE "))
+    {
+        return rest.split_whitespace().next();
+    }
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let end = line.find(['{', ' ', '\t']).unwrap_or(line.len());
+    let name = &line[..end];
+    for suffix in ["_bucket", "_sum", "_count"] {
+        if let Some(base) = name.strip_suffix(suffix)
+            && histogram_bases.contains(base)
+        {
+            return Some(base);
+        }
+    }
+    Some(name)
+}
+
+fn histogram_bases(text: &str) -> std::collections::HashSet<&str> {
+    text.lines()
+        .filter_map(|l| l.trim_start().strip_prefix("# TYPE "))
+        .filter_map(|rest| {
+            let mut it = rest.split_whitespace();
+            let name = it.next()?;
+            matches!(it.next()?, "histogram" | "summary").then_some(name)
+        })
+        .collect()
+}
+
+/// Names of every family declared (`# TYPE`) or sampled in `text`.
+pub(crate) fn family_names(text: &str) -> std::collections::HashSet<String> {
+    let bases = histogram_bases(text);
+    text.lines()
+        .filter_map(|l| line_family(l, &bases))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Keep the lines of `text` whose family satisfies `keep`. Comment lines that
+/// name no family are dropped.
+pub(crate) fn filter_families(text: &str, keep: impl Fn(&str) -> bool) -> String {
+    let bases = histogram_bases(text);
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some(family) = line_family(line, &bases)
+            && keep(family)
+        {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Register every family Loco records into, so `/_metrics` shows them (as
+/// `# HELP` / `# TYPE` lines) from the first scrape. Called at boot.
+pub(crate) fn register_all(ctx: &AppContext) {
+    registry::register();
+    http::register();
+    queue::register();
+    #[cfg(feature = "agui")]
+    agui::register();
+    #[cfg(feature = "cable")]
+    cable::register();
+    // Resolve the instance id now so it is fixed from boot.
+    let _ = instance::id();
+    let _ = ctx;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_keeps_histogram_suffixes_with_their_family() {
+        let text = "# HELP a_seconds A.\n# TYPE a_seconds histogram\n\
+                    a_seconds_bucket{le=\"1\"} 1\na_seconds_sum 1\na_seconds_count 1\n\
+                    # TYPE b gauge\nb 2\n";
+        let kept = filter_families(text, |n| n == "a_seconds");
+        assert!(kept.contains("a_seconds_bucket"));
+        assert!(kept.contains("a_seconds_count"));
+        assert!(!kept.contains("b 2"));
+        let known = family_names(text);
+        assert!(known.contains("a_seconds") && known.contains("b"));
+        assert!(!known.contains("a_seconds_bucket"));
+    }
 }

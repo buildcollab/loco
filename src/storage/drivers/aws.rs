@@ -4,7 +4,6 @@ use super::{opendal_adapter::OpendalAdapter, StoreDriver};
 use crate::storage::StorageResult;
 
 /// A set of AWS security credentials
-#[derive(Debug)]
 pub struct Credential {
     /// `AWS_ACCESS_KEY_ID`
     pub key_id: String,
@@ -12,6 +11,16 @@ pub struct Credential {
     pub secret_key: String,
     /// `AWS_SESSION_TOKEN`
     pub token: Option<String>,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("key_id", &self.key_id)
+            .field("secret_key", &"[redacted]")
+            .field("token", &self.token.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 /// Create new AWS s3 storage with bucket and region.
@@ -27,7 +36,33 @@ pub struct Credential {
 /// When could not initialize the client instance
 pub fn new(bucket_name: &str, region: &str) -> StorageResult<Box<dyn StoreDriver>> {
     let s3 = S3::default().bucket(bucket_name).region(region);
-    Ok(Box::new(OpendalAdapter::new(Operator::new(s3)?.finish())))
+    // opendal 0.58: Operator::new returns a finished Operator (no .finish()).
+    Ok(Box::new(OpendalAdapter::new(Operator::new(s3)?)))
+}
+
+/// Create new AWS s3 storage with bucket, region and a custom endpoint (for
+/// S3-compatible services such as `MinIO`). Credentials come from the
+/// environment, as with [`new`].
+///
+/// # Examples
+///```
+/// use loco_rs::storage::drivers::aws;
+/// let aws_driver = aws::with_endpoint("bucket_name", "region", "http://localhost:9000");
+/// ```
+///
+/// # Errors
+///
+/// When could not initialize the client instance
+pub fn with_endpoint(
+    bucket_name: &str,
+    region: &str,
+    endpoint: &str,
+) -> StorageResult<Box<dyn StoreDriver>> {
+    let s3 = S3::default()
+        .bucket(bucket_name)
+        .region(region)
+        .endpoint(endpoint);
+    Ok(Box::new(OpendalAdapter::new(Operator::new(s3)?)))
 }
 
 /// Create new AWS s3 storage with bucket, region and credentials and URL.
@@ -67,7 +102,7 @@ pub fn with_credentials_and_endpoint(
     if let Some(token) = credentials.token {
         s3 = s3.session_token(&token);
     }
-    Ok(Box::new(OpendalAdapter::new(Operator::new(s3)?.finish())))
+    Ok(Box::new(OpendalAdapter::new(Operator::new(s3)?)))
 }
 
 /// Create new AWS s3 storage with bucket, region and credentials.
@@ -99,22 +134,32 @@ pub fn with_credentials(
     if let Some(token) = credentials.token {
         s3 = s3.session_token(&token);
     }
-    Ok(Box::new(OpendalAdapter::new(Operator::new(s3)?.finish())))
+    Ok(Box::new(OpendalAdapter::new(Operator::new(s3)?)))
 }
 
-/// Build store with failure
-///
-/// # Panics
-///
-/// Panics if cannot build store
 #[cfg(test)]
-#[must_use]
-pub fn with_failure() -> Box<dyn StoreDriver> {
-    let s3 = S3::default()
-        .bucket("loco-test")
-        .region("ap-south-1")
-        .allow_anonymous()
-        .disable_ec2_metadata();
+mod tests {
+    use std::path::Path;
 
-    Box::new(OpendalAdapter::new(Operator::new(s3).unwrap().finish()))
+    use super::*;
+
+    // opendal 0.58 ships its HTTP client behind features and installs it at
+    // startup. Without them every request fails before touching the network.
+    #[tokio::test]
+    async fn requests_reach_the_network() {
+        let credential = Credential {
+            key_id: "key".to_string(),
+            secret_key: "secret".to_string(),
+            token: None,
+        };
+        let driver =
+            with_credentials_and_endpoint("bucket", "us-east-1", "http://127.0.0.1:1", credential)
+                .expect("build driver");
+        let err = driver
+            .upload(Path::new("probe.txt"), &bytes::Bytes::from_static(b"probe"))
+            .await
+            .expect_err("no server on port 1");
+        let msg = format!("{err:?}");
+        assert!(!msg.contains("HTTP transport is not installed"), "{msg}");
+    }
 }

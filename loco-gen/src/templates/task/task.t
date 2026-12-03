@@ -2,7 +2,7 @@
 {% set module_name = file_name | pascal_case -%}
 to: "src/tasks/{{file_name}}.rs"
 skip_exists: true
-message: "A Task `{{module_name}}` was added successfully. Run with `cargo run task {{name}}`."
+message: "A Task `{{module_name}}` was added successfully. Run with `cargo loco task {{name}}`."
 injections:
 - into: "src/tasks/mod.rs"
   append: true
@@ -23,6 +23,9 @@ impl Task for {{module_name}} {
         }
     }
     async fn run(&self, _app_context: &AppContext, _vars: &task::Vars) -> Result<()> {
+        // `cargo loco task {{name}} key:value file.txt --flag`
+        //   vars.cli_arg("key")  -> the `key:value` pairs
+        //   vars.args()          -> every argument, verbatim (`&[String]`)
         println!("Task {{module_name}} generated");
         Ok(())
     }

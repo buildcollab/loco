@@ -1,12 +1,13 @@
-use std::path::Path;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use opendal::{layers::RetryLayer, Operator};
 
-use super::{GetResponse, StoreDriver, UploadResponse};
+use super::{
+    GetResponse, ListEntry, PresignPutOptions, PresignedRequest, StoreDriver, UploadResponse,
+};
 use crate::storage::{stream::BytesStream, StorageError, StorageResult};
 
 pub struct OpendalAdapter {
@@ -81,7 +82,8 @@ impl StoreDriver for OpendalAdapter {
     /// Returns a `StorageResult` indicating the success of the rename/move
     /// operation.
     async fn rename(&self, from: &Path, to: &Path) -> StorageResult<()> {
-        if self.opendal_impl.info().full_capability().rename {
+        // opendal 0.58: full_capability()/native_capability() removed; use capability().
+        if self.opendal_impl.info().capability().rename {
             let from = from.display().to_string();
             let to = to.display().to_string();
             Ok(self.opendal_impl.rename(&from, &to).await?)
@@ -104,7 +106,9 @@ impl StoreDriver for OpendalAdapter {
     async fn copy(&self, from: &Path, to: &Path) -> StorageResult<()> {
         let from = from.display().to_string();
         let to = to.display().to_string();
-        if self.opendal_impl.info().full_capability().copy {
+        // opendal 0.58: full_capability() removed; use capability().
+        if self.opendal_impl.info().capability().copy {
+            // `copy` returns the destination `Metadata`; we don't surface it.
             self.opendal_impl.copy(&from, &to).await?;
         } else {
             let mut reader = self
@@ -143,6 +147,108 @@ impl StoreDriver for OpendalAdapter {
         Ok(self.opendal_impl.exists(&path).await.unwrap_or(false))
     }
 
+    /// Lists entries whose paths start with the given prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `StorageResult` with the listing operation's result.
+    async fn list(&self, path: &Path, recursive: bool) -> StorageResult<Vec<ListEntry>> {
+        // OpenDAL treats a prefix without a trailing slash as an exact-key
+        // lookup (returning the directory itself as a single entry) rather
+        // than a directory listing, so normalize the prefix before listing.
+        let mut prefix = path.display().to_string();
+        if !prefix.is_empty() && !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+
+        let entries = self
+            .opendal_impl
+            .list_with(&prefix)
+            .recursive(recursive)
+            .await?;
+
+        Ok(entries
+            .into_iter()
+            .map(|entry| {
+                let (path, meta) = entry.into_parts();
+                ListEntry::new(
+                    path,
+                    meta.is_dir(),
+                    Some(meta.content_length()),
+                    meta.last_modified().map(|ts| {
+                        chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::from(ts))
+                    }),
+                    meta.etag().map(std::string::ToString::to_string),
+                )
+            })
+            .collect())
+    }
+
+    /// Retrieves metadata for a single path without downloading its content.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `StorageResult` with the entry's metadata.
+    async fn stat(&self, path: &Path) -> StorageResult<ListEntry> {
+        let path_str = path.display().to_string();
+        let meta = self.opendal_impl.stat(&path_str).await?;
+        Ok(ListEntry::new(
+            path_str,
+            meta.is_dir(),
+            Some(meta.content_length()),
+            meta.last_modified()
+                .map(|ts| chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::from(ts))),
+            meta.etag().map(std::string::ToString::to_string),
+        ))
+    }
+
+    /// Builds a presigned `GET` URL via `OpenDAL`'s native presigning support.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `StorageResult` if the backend doesn't support presigning or
+    /// the request could not be built.
+    async fn presign_get(&self, path: &Path, expire: Duration) -> StorageResult<PresignedRequest> {
+        let req = self
+            .opendal_impl
+            .presign_read(&path.display().to_string(), expire)
+            .await?;
+        Ok(PresignedRequest::new(
+            req.method().clone(),
+            req.uri().clone(),
+            req.header().clone(),
+        ))
+    }
+
+    /// Builds a presigned `PUT` URL via `OpenDAL`'s native presigning support.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `StorageResult` if the backend doesn't support presigning or
+    /// the request could not be built.
+    async fn presign_put(
+        &self,
+        path: &Path,
+        expire: Duration,
+        options: PresignPutOptions,
+    ) -> StorageResult<PresignedRequest> {
+        let path = path.display().to_string();
+        let req = match options.content_type.as_deref() {
+            Some(content_type) => {
+                self.opendal_impl
+                    .presign_write_with(&path, expire)
+                    .content_type(content_type)
+                    .await?
+            }
+            None => self.opendal_impl.presign_write(&path, expire).await?,
+        };
+        Ok(PresignedRequest::new(
+            req.method().clone(),
+            req.uri().clone(),
+            req.header().clone(),
+        ))
+    }
+
     /// Native streaming implementation for `OpenDAL`.
     /// This directly uses `OpenDAL`'s reader for efficient streaming.
     async fn get_stream(&self, path: &Path) -> StorageResult<BytesStream> {
@@ -179,63 +285,5 @@ impl StoreDriver for OpendalAdapter {
             e_tag: meta.etag().map(std::string::ToString::to_string),
             version: meta.version().map(std::string::ToString::to_string),
         })
-    }
-
-    /// Returns a signed/public URL for the object at `path`. Backed by
-    /// OpenDAL's native `presign_read`, which works for S3, GCS, Azure
-    /// and any other driver advertising `presign_read` capability.
-    /// Drivers that don't (local fs, in-memory) error
-    /// [`StorageError::NotSupported`].
-    async fn presign_read(&self, path: &Path, expire: Duration) -> StorageResult<String> {
-        if !self.opendal_impl.info().full_capability().presign_read {
-            return Err(StorageError::NotSupported);
-        }
-        let presigned = self
-            .opendal_impl
-            .presign_read(&path.display().to_string(), expire)
-            .await?;
-        Ok(presigned.uri().to_string())
-    }
-
-    /// Returns a presigned PUT URL clients can upload bytes to directly,
-    /// via OpenDAL's `presign_write`. Drivers that don't support direct
-    /// uploads error [`StorageError::NotSupported`].
-    async fn presign_write(&self, path: &Path, expire: Duration) -> StorageResult<String> {
-        if !self.opendal_impl.info().full_capability().presign_write {
-            return Err(StorageError::NotSupported);
-        }
-        let presigned = self
-            .opendal_impl
-            .presign_write(&path.display().to_string(), expire)
-            .await?;
-        Ok(presigned.uri().to_string())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::{drivers::mem, StorageError};
-
-    #[tokio::test]
-    async fn presign_read_errors_not_supported_for_in_memory_driver() {
-        // The memory driver doesn't expose any URL surface — callers
-        // must proxy bytes through their own controller.
-        let driver = mem::new();
-        let err = driver
-            .presign_read(Path::new("nope"), Duration::from_secs(60))
-            .await
-            .expect_err("mem driver shouldn't support presign_read");
-        assert!(matches!(err, StorageError::NotSupported));
-    }
-
-    #[tokio::test]
-    async fn presign_write_errors_not_supported_for_in_memory_driver() {
-        let driver = mem::new();
-        let err = driver
-            .presign_write(Path::new("nope"), Duration::from_secs(60))
-            .await
-            .expect_err("mem driver shouldn't support presign_write");
-        assert!(matches!(err, StorageError::NotSupported));
     }
 }

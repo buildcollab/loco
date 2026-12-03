@@ -26,6 +26,13 @@ pub trait PubSub: Send + Sync + 'static {
     /// # Errors
     /// Backend-specific transport errors.
     async fn subscribe(&self, topic: &str) -> Result<Subscription>;
+
+    /// Stop the backend's background work (polling loops, reader tasks) and
+    /// end every live [`Subscription`] (their `recv` returns `None`), so that
+    /// open SSE / WebSocket connections close and graceful shutdown can
+    /// finish. Called from the default [`Hooks::serve`](crate::app::Hooks::serve)
+    /// once a shutdown signal arrives. Idempotent; the default does nothing.
+    fn shutdown(&self) {}
 }
 
 /// A live subscription to a topic. Yields payloads via [`Self::recv`] and

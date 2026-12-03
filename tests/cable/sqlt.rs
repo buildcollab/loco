@@ -62,3 +62,31 @@ async fn sqlt_publish_to_websocket_subscriber() {
     let payload = recv_task.await.expect("ws task");
     assert_eq!(payload, b"persisted hello");
 }
+
+/// A polled backend must stop and end its subscriptions on shutdown, or open
+/// SSE / WebSocket streams hold up graceful shutdown.
+#[tokio::test]
+async fn sqlt_shutdown_ends_subscriptions_and_stops_polling() {
+    let dir = tree_fs::TreeBuilder::default()
+        .drop(true)
+        .create()
+        .expect("tempdir");
+    let path = dir.root.join("cable_shutdown.sqlite");
+    let path_str = path.to_str().unwrap().to_string();
+
+    let provider = sqlt::create_provider(&config(&path_str)).await.unwrap();
+    let cable = Cable::from_arc(provider);
+    let mut sub = cable.subscribe("t").await.unwrap();
+
+    cable.shutdown();
+
+    let ended = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("shutdown must end the subscription");
+    assert!(ended.is_none());
+
+    // Nothing is delivered after shutdown, even though a row is published.
+    let _ = cable.publish("t", Bytes::from_static(b"late")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(sub.try_recv().is_none());
+}

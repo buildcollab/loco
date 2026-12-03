@@ -1,7 +1,6 @@
 use super::utils::{guess_file_by_time, APP_ROUTS, MIGRATION_SRC_LIB};
 use insta::{assert_snapshot, with_settings};
-use loco_gen::{collect_messages, generate, tera_ext, AppInfo, Component};
-use rrgen::RRgen;
+use loco_gen::{collect_messages, generate, AppInfo, Component, RRgen};
 use std::fs;
 
 #[test]
@@ -25,13 +24,14 @@ fn can_generate() {
         .create()
         .unwrap();
 
-    let rrgen = RRgen::with_working_dir(&tree_fs.root).add_template_engine(tera_ext::new());
+    let rrgen = RRgen::with_working_dir(&tree_fs.root);
 
     let gen_result = generate(
         &rrgen,
         component,
         &AppInfo {
             app_name: "tester".to_string(),
+            working_dir: tree_fs.root.clone(),
         },
     )
     .expect("Generation failed");

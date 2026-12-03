@@ -111,6 +111,19 @@ pub async fn ws_connect_and_recv_one(addr: SocketAddr, path: &str, timeout: Dura
     payload
 }
 
+/// Report that a backend is unreachable. Tests skip by default so a plain
+/// `cargo test --all-features` works without services; set
+/// `LOCO_TEST_REQUIRE_SERVICES=1` (as a gate or CI job with services should)
+/// to make an unreachable backend fail the test instead of passing vacuously.
+#[cfg(any(feature = "cable_pg", feature = "cable_redis"))]
+fn skip_or_panic(message: &str) {
+    assert!(
+        std::env::var_os("LOCO_TEST_REQUIRE_SERVICES").is_none(),
+        "{message} (LOCO_TEST_REQUIRE_SERVICES is set)"
+    );
+    eprintln!("{message}");
+}
+
 /// Resolve a Postgres URL: env override `LOCO_TEST_PG_URL`, then default to
 /// a local instance. Returns `None` (and the test should skip) when nothing
 /// is reachable.
@@ -129,9 +142,9 @@ pub async fn pg_url_or_skip() -> Option<String> {
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    eprintln!(
+    skip_or_panic(&format!(
         "[cable::pg] no Postgres reachable at {uri} — skipping. Set LOCO_TEST_PG_URL to override."
-    );
+    ));
     None
 }
 
@@ -159,9 +172,9 @@ pub async fn redis_url_or_skip() -> Option<String> {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
-    eprintln!(
+    skip_or_panic(&format!(
         "[cable::redis] no Redis reachable at {uri} — skipping. Set LOCO_TEST_REDIS_URL to override."
-    );
+    ));
     None
 }
 

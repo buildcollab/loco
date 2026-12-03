@@ -19,29 +19,41 @@ use crate::{
     app::{AppContext, Hooks, Initializer},
     banner::print_banner,
     bgworker, cache,
-    config::{self, Config, WorkerMode},
+    config::{Config, WorkerMode},
     controller::ListRoutes,
     env_vars,
     environment::Environment,
     errors::Error,
-    mailer::{EmailSender, MailerWorker},
-    prelude::BackgroundWorker,
     scheduler::{self, Scheduler},
-    storage::{self, Storage},
+    storage,
     task::{self, Tasks},
     Result,
 };
+#[cfg(feature = "mailer")]
+use crate::{
+    config,
+    mailer::{EmailSender, MailerWorker},
+    prelude::BackgroundWorker,
+};
 
 /// Represents the application startup mode.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum StartMode {
     /// Run the application as a server only. when running web server only,
     /// workers job will not handle.
     ServerOnly,
     /// Run the application web server and the worker in the same process.
     ServerAndWorker,
+    /// Run the server and scheduler without workers.
+    ServerAndScheduler,
     /// Pulling job worker and execute them
     WorkerOnly {
+        /// Specifies that the worker should only handle jobs associated with one of these tags.
+        /// If empty, the worker handles all jobs.
+        tags: Vec<String>,
+    },
+    /// Run workers and scheduler without the HTTP server.
+    WorkerAndScheduler {
         /// Specifies that the worker should only handle jobs associated with one of these tags.
         /// If empty, the worker handles all jobs.
         tags: Vec<String>,
@@ -98,6 +110,15 @@ pub async fn start<H: Hooks>(
         print_banner(&boot, &server_config);
     }
 
+    // buildcollab: sample queue depth for `/_metrics` until `start` returns
+    // (the server or worker loop below ends on shutdown), which drops the guard
+    // and cancels the sampler.
+    let _queue_sampler = if boot.router.is_some() || boot.worker.is_some() {
+        crate::metrics::queue::spawn_sampler(&boot.app_context)
+    } else {
+        None
+    };
+
     let BootResult {
         router,
         worker,
@@ -129,7 +150,7 @@ pub async fn start<H: Hooks>(
                 None
             };
 
-            shutdown_signal().await;
+            await_shutdown_then_run_hook::<H>(&app_context, shutdown_signal()).await;
 
             if let Some(handle) = handle {
                 shutdown_and_await_queue_worker(&app_context, handle).await?;
@@ -137,7 +158,33 @@ pub async fn start<H: Hooks>(
         }
         _ => {}
     }
+    // buildcollab: flush spans still buffered by the OTLP exporter.
+    #[cfg(feature = "otel")]
+    crate::telemetry::shutdown().await;
     Ok(())
+}
+
+/// Waits for `shutdown` to resolve, then runs [`Hooks::on_shutdown`].
+///
+/// This is used by the worker-only / worker-and-scheduler start modes, which
+/// (unlike the server modes) have no Axum graceful-shutdown hook of their own
+/// to invoke `on_shutdown` from. Extracted out of [`start`] purely so the
+/// "wait, then hook" sequence can be exercised in tests with an
+/// already-resolved `shutdown` future, instead of the real
+/// [`shutdown_signal`] (which blocks on OS signals).
+async fn await_shutdown_then_run_hook<H: Hooks>(
+    app_context: &AppContext,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    shutdown.await;
+    H::on_shutdown(app_context).await;
+    // buildcollab: agent run streams, then cable
+    #[cfg(feature = "agui")]
+    crate::agui::shutdown(app_context);
+    #[cfg(feature = "cable")]
+    if let Some(cable) = &app_context.cable {
+        cable.shutdown();
+    }
 }
 
 fn start_queue_worker(app_context: &AppContext, tags: Vec<String>) -> Result<JoinHandle<()>> {
@@ -331,8 +378,13 @@ pub async fn run_db<H: Hooks, M: MigratorTrait>(
         } => {
             tracing::warn!(reset = reset, from = %from.display(), "seed:");
 
-            if dump || dump_tables.is_some() {
-                db::dump_tables(&app_context.db, from.as_path(), dump_tables).await?;
+            if let Some(tables) = dump_tables {
+                // Explicit table list: schema-introspection dump of just those tables.
+                db::dump_tables(&app_context.db, from.as_path(), Some(tables)).await?;
+            } else if dump {
+                // Plain `--dump`: route through Hooks::dump so apps can override
+                // it with typed, streaming db::dump per entity.
+                db::run_app_dump::<H>(app_context, &from).await?;
             } else {
                 if reset {
                     db::reset::<M>(&app_context.db).await?;
@@ -358,7 +410,10 @@ pub async fn create_context<H: Hooks>(
     config: Config,
 ) -> Result<AppContext> {
     if config.logger.pretty_backtrace {
-        std::env::set_var("RUST_BACKTRACE", "1");
+        // SAFETY: `create_context` runs during boot, before the server or any
+        // background-worker threads are spawned, so no other thread is reading
+        // or writing the environment concurrently.
+        unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
         warn!(
             "pretty backtraces are enabled (this is great for development but has a runtime cost \
              for production. disable with `logger.pretty_backtrace` in your config yaml)"
@@ -367,26 +422,55 @@ pub async fn create_context<H: Hooks>(
     #[cfg(feature = "with-db")]
     let db = db::connect(&config.database).await?;
 
+    #[cfg(feature = "mailer")]
     let mailer = if let Some(cfg) = config.mailer.as_ref() {
         create_mailer(cfg)?
     } else {
         None
     };
+    #[cfg(not(feature = "mailer"))]
+    if config
+        .mailer
+        .as_ref()
+        .is_some_and(|cfg| cfg.stub || cfg.smtp.as_ref().is_some_and(|smtp| smtp.enable))
+    {
+        return Err(Error::Message(
+            "the config enables a mailer, but loco-rs was built without the `mailer` feature"
+                .to_string(),
+        ));
+    }
 
     let queue_provider = bgworker::create_queue_provider(&config).await?;
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
     let cable = crate::cable::create_provider(&config).await?;
+    #[cfg(feature = "with-db")]
+    let cache = cache::create_cache_provider_with_db(&config, &db).await?;
+    #[cfg(not(feature = "with-db"))]
+    let cache = cache::create_cache_provider(&config).await?;
+    let storage = storage::create_storage_provider(&config)?;
     let ctx = AppContext {
         environment: environment.clone(),
         #[cfg(feature = "with-db")]
         db,
         queue_provider,
+        #[cfg(feature = "cable")]
         cable,
-        storage: Storage::single(storage::drivers::null::new()).into(),
-        cache: cache::create_cache_provider(&config).await?,
+        storage: storage.into(),
+        cache,
         config,
+        #[cfg(feature = "mailer")]
         mailer,
         shared_store: Arc::new(crate::app::SharedStore::default()),
     };
+
+    // Refuse a session configuration that cannot work. The server-side store
+    // itself opens on first use, so commands that never touch a session
+    // (migrations, tasks) need neither its table nor Redis.
+    #[cfg(feature = "auth_session")]
+    crate::auth::session_store::validate(&ctx.config)?;
+    #[cfg(feature = "auth_oauth")]
+    crate::auth::oauth::validate(&ctx.config)?;
 
     H::after_context(ctx).await
 }
@@ -444,13 +528,17 @@ pub async fn run_app<H: Hooks>(mode: &StartMode, app_context: AppContext) -> Res
         initializer.before_run(&app_context).await?;
     }
 
-    let mut channel_registry = crate::cable::ChannelRegistry::new();
-    H::register_channels(&app_context, &mut channel_registry).await?;
-    if !channel_registry.is_empty() {
-        info!(
-            channels = ?channel_registry.names().collect::<Vec<_>>(),
-            "cable channels registered"
-        );
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
+    {
+        let mut channel_registry = crate::cable::ChannelRegistry::new();
+        H::register_channels(&app_context, &mut channel_registry).await?;
+        if !channel_registry.is_empty() {
+            info!(
+                channels = ?channel_registry.names().collect::<Vec<_>>(),
+                "cable channels registered"
+            );
+        }
     }
 
     match mode {
@@ -473,6 +561,15 @@ pub async fn run_app<H: Hooks>(mode: &StartMode, app_context: AppContext) -> Res
                 run_scheduler: false,
             })
         }
+        StartMode::ServerAndScheduler => {
+            let router = setup_routes::<H>(&app_context, &initializers).await?;
+            Ok(BootResult {
+                app_context,
+                router: Some(router),
+                worker: None,
+                run_scheduler: true,
+            })
+        }
         StartMode::All => {
             register_workers::<H>(&app_context).await?;
             let router = setup_routes::<H>(&app_context, &initializers).await?;
@@ -492,6 +589,15 @@ pub async fn run_app<H: Hooks>(mode: &StartMode, app_context: AppContext) -> Res
                 run_scheduler: false,
             })
         }
+        StartMode::WorkerAndScheduler { tags } => {
+            register_workers::<H>(&app_context).await?;
+            Ok(BootResult {
+                app_context,
+                router: None,
+                worker: Some(tags.clone()),
+                run_scheduler: true,
+            })
+        }
     }
 }
 
@@ -500,15 +606,10 @@ async fn setup_routes<H: Hooks>(
     app_context: &AppContext,
     initializers: &[Box<dyn Initializer>],
 ) -> Result<Router> {
-    // Ensure the OpenTelemetry pipeline is initialized before any routes or the
-    // application's `after_routes` (which may install HTTP metrics) run, even if
-    // the app overrode `init_logger`.
-    #[cfg(feature = "otel")]
-    crate::metrics::otel::init()?;
-
     let app = H::before_routes(app_context).await?;
     let app_routes = H::routes(app_context);
 
+    // buildcollab: `/_server` and `/_metrics` monitoring endpoints.
     // Capture the server-info manifest while the routes are known, before they
     // are consumed by the router. Served at `/_server`.
     app_context
@@ -517,9 +618,8 @@ async fn setup_routes<H: Hooks>(
             app_context,
             &app_routes,
         ));
-
-    // Wire up the `/_metrics` endpoint: record the boot time for uptime and
-    // register the application's metrics renderer.
+    // Record the boot time for uptime and register the application's metrics
+    // renderer for `/_metrics`.
     app_context
         .shared_store
         .insert(crate::metrics::BootTime::now());
@@ -534,13 +634,27 @@ async fn setup_routes<H: Hooks>(
         router = initializer.after_routes(router, app_context).await?;
     }
 
+    // buildcollab: HTTP request metrics as the outermost layer, so every
+    // request (including ones short-circuited by other middleware, and those
+    // that matched no route) is counted. Idempotent with a hand-installed
+    // `metrics::http::track`.
+    crate::metrics::register_all(app_context);
+    if app_context.config.server.monitoring.http_metrics {
+        router = router.layer(axum::middleware::from_fn(
+            crate::metrics::http::track_requests,
+        ));
+    }
+
     Ok(router)
 }
 
 async fn register_workers<H: Hooks>(app_context: &AppContext) -> Result<()> {
     if app_context.config.workers.mode == WorkerMode::BackgroundQueue {
         if let Some(queue) = &app_context.queue_provider {
+            #[cfg(feature = "mailer")]
             queue.register(MailerWorker::build(app_context)).await?;
+            #[cfg(feature = "notifications")]
+            crate::notifications::register_worker(app_context, queue).await?;
             H::connect_workers(app_context, queue).await?;
         } else {
             return Err(Error::QueueProviderMissing);
@@ -604,16 +718,124 @@ pub fn list_middlewares<H: Hooks>(ctx: &AppContext) -> Vec<MiddlewareInfo> {
         .collect::<Vec<_>>()
 }
 
+#[cfg(feature = "mailer")]
 /// Initializes an [`EmailSender`] based on the mailer configuration settings
 /// ([`config::Mailer`]).
 fn create_mailer(config: &config::Mailer) -> Result<Option<EmailSender>> {
     if config.stub {
         return Ok(Some(EmailSender::stub()));
     }
-    if let Some(smtp) = config.smtp.as_ref() {
-        if smtp.enable {
-            return Ok(Some(EmailSender::smtp(smtp)?));
-        }
+    if let Some(smtp) = config.smtp.as_ref()
+        && smtp.enable
+    {
+        return Ok(Some(EmailSender::smtp(smtp)?));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::{bgworker::Queue, controller::AppRoutes, tests_cfg::app::get_app_context};
+
+    /// A `Hooks` impl whose only interesting behavior is `on_shutdown`: it
+    /// flips a flag stashed in the `AppContext`'s `shared_store` so tests can
+    /// observe whether the hook actually ran. Every other method is an
+    /// unreachable stub because `await_shutdown_then_run_hook` never calls
+    /// them.
+    struct ShutdownFlagHooks;
+
+    #[async_trait]
+    impl Hooks for ShutdownFlagHooks {
+        fn app_name() -> &'static str {
+            "shutdown_flag_hooks_test"
+        }
+
+        async fn boot(
+            _mode: StartMode,
+            _environment: &Environment,
+            _config: Config,
+        ) -> Result<BootResult> {
+            unreachable!("not exercised by this test")
+        }
+
+        async fn connect_workers(_ctx: &AppContext, _queue: &Queue) -> Result<()> {
+            unreachable!("not exercised by this test")
+        }
+
+        fn register_tasks(_tasks: &mut task::Tasks) {
+            unreachable!("not exercised by this test")
+        }
+
+        async fn truncate(_ctx: &AppContext) -> Result<()> {
+            unreachable!("not exercised by this test")
+        }
+
+        async fn seed(_ctx: &AppContext, _path: &Path) -> Result<()> {
+            unreachable!("not exercised by this test")
+        }
+
+        fn routes(_ctx: &AppContext) -> AppRoutes {
+            unreachable!("not exercised by this test")
+        }
+
+        async fn on_shutdown(ctx: &AppContext) {
+            if let Some(flag) = ctx.shared_store.get::<Arc<AtomicBool>>() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_await_shutdown_then_run_hook_invokes_on_shutdown() {
+        let app_context = get_app_context().await;
+        let shutdown_hook_fired = Arc::new(AtomicBool::new(false));
+        app_context.shared_store.insert(shutdown_hook_fired.clone());
+
+        // An already-resolved future stands in for `shutdown_signal()`, so
+        // the test doesn't have to wait on (or fake) an OS signal.
+        await_shutdown_then_run_hook::<ShutdownFlagHooks>(&app_context, std::future::ready(()))
+            .await;
+
+        assert!(
+            shutdown_hook_fired.load(Ordering::SeqCst),
+            "on_shutdown should fire once the shutdown future resolves"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_await_shutdown_then_run_hook_waits_for_shutdown_before_running_hook() {
+        let app_context = get_app_context().await;
+        let shutdown_hook_fired = Arc::new(AtomicBool::new(false));
+        app_context.shared_store.insert(shutdown_hook_fired.clone());
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = async move {
+            let _ = rx.await;
+        };
+
+        let fut = await_shutdown_then_run_hook::<ShutdownFlagHooks>(&app_context, shutdown);
+        futures_util::pin_mut!(fut);
+
+        // Poll once: the shutdown future hasn't resolved yet, so the hook
+        // must not have run.
+        let still_pending = futures_util::poll!(&mut fut);
+        assert!(matches!(still_pending, std::task::Poll::Pending));
+        assert!(
+            !shutdown_hook_fired.load(Ordering::SeqCst),
+            "on_shutdown must not fire before shutdown resolves"
+        );
+
+        tx.send(()).expect("receiver dropped");
+        fut.await;
+
+        assert!(
+            shutdown_hook_fired.load(Ordering::SeqCst),
+            "on_shutdown should fire after shutdown resolves"
+        );
+    }
 }

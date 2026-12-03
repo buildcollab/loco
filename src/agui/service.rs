@@ -66,14 +66,13 @@ pub fn provider_for_agent(ctx: &AppContext, agent: &str, default_model: &str) ->
         .agui
         .as_ref()
         .is_some_and(|cfg| matches!(cfg.provider, ProviderConfig::Stub(_)));
-    if stub {
-        if let Some(reply) = ctx
+    if stub
+        && let Some(reply) = ctx
             .shared_store
             .get_ref::<super::provider::StubReplies>()
             .and_then(|r| r.get(agent).map(str::to_string))
-        {
-            return Box::new(StubProvider::with_reply(reply));
-        }
+    {
+        return Box::new(StubProvider::with_reply(reply));
     }
     provider(ctx, default_model)
 }
@@ -85,36 +84,35 @@ pub fn provider_for_agent(ctx: &AppContext, agent: &str, default_model: &str) ->
 /// Propagates DB errors while loading the conversation and its context items.
 pub async fn assemble_system(ctx: &AgentCtx<'_>, base: &str) -> Result<String> {
     let mut parts = vec![base.to_string()];
-    if let Ok(uuid) = Uuid::parse_str(&ctx.thread_id) {
-        if let Some(conv) = conversations::Entity::find()
+    if let Ok(uuid) = Uuid::parse_str(&ctx.thread_id)
+        && let Some(conv) = conversations::Entity::find()
             .filter(conversations::Column::Pid.eq(uuid))
             .one(&ctx.app.db)
             .await?
-        {
-            if let Some(mode) = &ctx.mode {
-                parts.push(format!("# Mode: {mode}"));
+    {
+        if let Some(mode) = &ctx.mode {
+            parts.push(format!("# Mode: {mode}"));
+        }
+        let items = context_items::Entity::find()
+            .filter(context_items::Column::ConversationId.eq(conv.id))
+            .all(&ctx.app.db)
+            .await?;
+        let mut attachments: Vec<String> = Vec::new();
+        for item in items {
+            if let Some(content) = item.content {
+                parts.push(format!("# Context: {}\n{content}", item.name));
+            } else if item.reference.is_some() {
+                // File/resource with no inline content: tell the model it
+                // exists so it can fetch it via the `read_context` tool.
+                attachments.push(item.name);
             }
-            let items = context_items::Entity::find()
-                .filter(context_items::Column::ConversationId.eq(conv.id))
-                .all(&ctx.app.db)
-                .await?;
-            let mut attachments: Vec<String> = Vec::new();
-            for item in items {
-                if let Some(content) = item.content {
-                    parts.push(format!("# Context: {}\n{content}", item.name));
-                } else if item.reference.is_some() {
-                    // File/resource with no inline content: tell the model it
-                    // exists so it can fetch it via the `read_context` tool.
-                    attachments.push(item.name);
-                }
-            }
-            if !attachments.is_empty() {
-                parts.push(format!(
-                    "# Attachments\nThe following are attached to this conversation; read one with \
+        }
+        if !attachments.is_empty() {
+            parts.push(format!(
+                "# Attachments\nThe following are attached to this conversation; read one with \
                      the `read_context` tool: {}",
-                    attachments.join(", ")
-                ));
-            }
+                attachments.join(", ")
+            ));
         }
     }
     Ok(parts.join("\n\n"))
@@ -172,7 +170,7 @@ pub async fn create_conversation(
 /// Propagates DB errors while updating the conversation.
 pub async fn set_active_run(
     db: &DatabaseConnection,
-    conversation_id: i32,
+    conversation_id: i64,
     run_id: Option<&str>,
 ) -> Result<()> {
     if let Some(row) = conversations::Entity::find_by_id(conversation_id)
@@ -194,7 +192,7 @@ pub async fn set_active_run(
 /// Propagates DB errors.
 pub async fn acquire_active_run(
     db: &DatabaseConnection,
-    conversation_id: i32,
+    conversation_id: i64,
     expected: Option<&str>,
     run_id: &str,
 ) -> Result<bool> {
@@ -232,7 +230,7 @@ pub async fn release_active_run(db: &DatabaseConnection, run_id: &str) -> Result
 ///
 /// # Errors
 /// Propagates DB errors while updating the conversation.
-pub async fn clear_active_run(db: &DatabaseConnection, conversation_id: i32) -> Result<()> {
+pub async fn clear_active_run(db: &DatabaseConnection, conversation_id: i64) -> Result<()> {
     set_active_run(db, conversation_id, None).await
 }
 
@@ -240,7 +238,7 @@ pub async fn clear_active_run(db: &DatabaseConnection, conversation_id: i32) -> 
 ///
 /// # Errors
 /// Propagates DB errors while updating the conversation.
-pub async fn set_title(db: &DatabaseConnection, conversation_id: i32, title: &str) -> Result<()> {
+pub async fn set_title(db: &DatabaseConnection, conversation_id: i64, title: &str) -> Result<()> {
     if let Some(row) = conversations::Entity::find_by_id(conversation_id)
         .one(db)
         .await?

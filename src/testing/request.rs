@@ -56,9 +56,19 @@ pub struct RequestConfig {
     /// The default content type for all requests.
     pub default_content_type: Option<String>,
     /// The default scheme to use for requests (e.g., "http" or "https").
+    ///
+    /// Deprecated: `axum-test` 21 removed `default_scheme` from its server
+    /// config, so this value has nothing to configure and is only logged when
+    /// it differs from `"http"`. Pass absolute URLs (`https://localhost/...`)
+    /// to a request to override the scheme per request instead.
+    #[deprecated(
+        since = "1.5.0",
+        note = "axum-test 21 has no default scheme; pass an absolute URL per request instead"
+    )]
     pub default_scheme: String,
 }
 
+#[allow(deprecated)]
 impl Default for RequestConfig {
     fn default() -> Self {
         RequestConfigBuilder::new().build()
@@ -72,6 +82,7 @@ pub struct RequestConfigBuilder {
     default_scheme: String,
 }
 
+#[allow(deprecated)]
 impl RequestConfigBuilder {
     /// Creates a new [`RequestConfigBuilder`] with default values.
     #[must_use]
@@ -98,6 +109,14 @@ impl RequestConfigBuilder {
     }
 
     /// Sets the default scheme to use for requests.
+    ///
+    /// Deprecated: `axum-test` 21 no longer supports a default scheme, so this
+    /// has no effect on the test server (a warning is logged if it is not
+    /// `"http"`).
+    #[deprecated(
+        since = "1.5.0",
+        note = "axum-test 21 has no default scheme; pass an absolute URL per request instead"
+    )]
     #[must_use]
     pub fn default_scheme<S: Into<String>>(mut self, scheme: S) -> Self {
         self.default_scheme = scheme.into();
@@ -122,8 +141,15 @@ impl Default for RequestConfigBuilder {
 }
 
 // Implement the From trait for automatic conversion
+#[allow(deprecated)]
 impl From<RequestConfig> for TestServerConfig {
     fn from(request_config: RequestConfig) -> Self {
+        if request_config.default_scheme != "http" {
+            tracing::warn!(
+                scheme = %request_config.default_scheme,
+                "RequestConfig::default_scheme is ignored: axum-test 21 has no default scheme"
+            );
+        }
         Self {
             default_content_type: request_config.default_content_type,
             save_cookies: request_config.save_cookies,
@@ -242,9 +268,9 @@ pub async fn boot_test_with_create_db<H: Hooks>() -> Result<BootResultWrapper> {
 ///     let port = get_available_port().await;
 ///     let boot = boot_test_unique_port::<App>(Some(port)).await;
 ///
-///     /// .....
-///     assert!(false)
+///     // .....
 /// }
+/// ```
 pub async fn boot_test_unique_port<H: Hooks>(port: Option<i32>) -> Result<BootResult> {
     let mut config = H::load_config(&Environment::Test).await?;
     config.server = Server {
@@ -357,7 +383,7 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let boot: BootResult = boot_test::<H>().await.unwrap();
-    request_internal::<F, Fut>(callback, &boot, config).await;
+    request_internal(callback, &boot, config).await;
 }
 
 /// Executes a test server request with a created database using a custom [`RequestConfig`].
@@ -384,5 +410,5 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let boot_wrapper: BootResultWrapper = boot_test_with_create_db::<H>().await.unwrap();
-    request_internal::<F, Fut>(callback, &boot_wrapper.inner, config).await;
+    request_internal(callback, &boot_wrapper.inner, config).await;
 }

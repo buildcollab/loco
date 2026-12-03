@@ -201,8 +201,8 @@ pub(crate) async fn build(
         .flat_map(|(task, rows)| rows.iter().map(move |r| (r.run_id.clone(), task.clone())))
         .collect();
 
-    let conversation_ids: Vec<i32> = heads.iter().filter_map(|h| h.conversation_id).collect();
-    let contexts: HashMap<i32, String> = conversations::Entity::find()
+    let conversation_ids: Vec<i64> = heads.iter().filter_map(|h| h.conversation_id).collect();
+    let contexts: HashMap<i64, String> = conversations::Entity::find()
         .filter(conversations::Column::Id.is_in(conversation_ids))
         .all(db)
         .await?

@@ -5,7 +5,9 @@ use {sea_orm::DatabaseConnection, std::path::Path};
 
 use std::{
     any::{Any, TypeId},
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::Arc,
 };
 
@@ -14,10 +16,15 @@ use axum::extract::FromRef;
 use axum::Router as AxumRouter;
 use dashmap::DashMap;
 
+#[cfg(feature = "mailer")]
+use crate::mailer::EmailSender;
+// buildcollab: realtime cable
+#[cfg(feature = "cable")]
+use crate::cable::{Cable, ChannelRegistry};
+
 use crate::{
     bgworker::{self, Queue},
     boot::{shutdown_signal, BootResult, ServeParams, StartMode},
-    cable::{Cable, ChannelRegistry},
     cache::{self},
     config::Config,
     controller::{
@@ -25,8 +32,7 @@ use crate::{
         AppRoutes,
     },
     environment::Environment,
-    mailer::EmailSender,
-    storage::Storage,
+    storage::{self, Storage},
     task::Tasks,
     Result,
 };
@@ -253,6 +259,7 @@ impl<T: 'static + Send + Sync> std::ops::Deref for RefGuard<'_, T> {
 /// lifetime.
 #[derive(Clone, FromRef)]
 #[allow(clippy::module_name_repetitions)]
+#[non_exhaustive]
 pub struct AppContext {
     /// The environment in which the application is running.
     pub environment: Environment,
@@ -263,10 +270,13 @@ pub struct AppContext {
     pub queue_provider: Option<Arc<bgworker::Queue>>,
     /// Realtime pub/sub provider for WebSocket / SSE channels.
     /// `None` when no `cable` section is configured.
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
     pub cable: Option<Cable>,
     /// Configuration settings for the application
     pub config: Config,
     /// An optional email sender component that can be used to send email.
+    #[cfg(feature = "mailer")]
     pub mailer: Option<EmailSender>,
     // An optional storage instance for the application
     pub storage: Arc<Storage>,
@@ -274,6 +284,168 @@ pub struct AppContext {
     pub cache: Arc<cache::Cache>,
     /// Shared store for arbitrary application data
     pub shared_store: Arc<SharedStore>,
+}
+
+/// Builder for [`AppContext`].
+///
+/// Because `AppContext` is `#[non_exhaustive]`,
+/// external crates must construct it through this builder (or the framework's
+/// boot path) rather than a struct literal — so new fields added in future
+/// releases are non-breaking. Required components are constructor arguments;
+/// optional components default to no-op providers unless set.
+#[must_use]
+pub struct AppContextBuilder {
+    environment: Environment,
+    #[cfg(feature = "with-db")]
+    db: DatabaseConnection,
+    config: Config,
+    queue_provider: Option<Arc<bgworker::Queue>>,
+    #[cfg(feature = "cable")]
+    cable: Option<Cable>,
+    #[cfg(feature = "mailer")]
+    mailer: Option<EmailSender>,
+    storage: Option<Arc<Storage>>,
+    cache: Option<Arc<cache::Cache>>,
+    shared_store: Option<Arc<SharedStore>>,
+}
+
+impl AppContext {
+    /// Start building an [`AppContext`]. (with-db)
+    #[cfg(feature = "with-db")]
+    pub fn builder(
+        environment: Environment,
+        db: DatabaseConnection,
+        config: Config,
+    ) -> AppContextBuilder {
+        AppContextBuilder {
+            environment,
+            db,
+            config,
+            queue_provider: None,
+            #[cfg(feature = "cable")]
+            cable: None,
+            #[cfg(feature = "mailer")]
+            mailer: None,
+            storage: None,
+            cache: None,
+            shared_store: None,
+        }
+    }
+
+    /// Start building an [`AppContext`]. (no-db)
+    #[cfg(not(feature = "with-db"))]
+    pub fn builder(environment: Environment, config: Config) -> AppContextBuilder {
+        AppContextBuilder {
+            environment,
+            config,
+            queue_provider: None,
+            #[cfg(feature = "cable")]
+            cable: None,
+            #[cfg(feature = "mailer")]
+            mailer: None,
+            storage: None,
+            cache: None,
+            shared_store: None,
+        }
+    }
+
+    /// Turn an existing context back into a builder, carrying **every**
+    /// component over.
+    ///
+    /// This is the escape hatch for [`Hooks::after_context`]. Because
+    /// `AppContext` is `#[non_exhaustive]`, functional-update syntax —
+    /// `AppContext { storage, ..ctx }`, the idiom that hook was documented
+    /// with — does not compile outside this crate. Starting over from
+    /// [`AppContext::builder`] does compile, but silently discards whatever
+    /// the boot sequence already placed on the context: the mailer, the queue
+    /// provider, the cache, the shared store. Round-tripping through the
+    /// builder replaces one component and keeps the rest.
+    ///
+    /// ```rust,ignore
+    /// async fn after_context(ctx: AppContext) -> Result<AppContext> {
+    ///     Ok(ctx
+    ///         .into_builder()
+    ///         .storage(Storage::single(storage::drivers::local::new()).into())
+    ///         .build())
+    /// }
+    /// ```
+    pub fn into_builder(self) -> AppContextBuilder {
+        AppContextBuilder {
+            environment: self.environment,
+            #[cfg(feature = "with-db")]
+            db: self.db,
+            config: self.config,
+            queue_provider: self.queue_provider,
+            #[cfg(feature = "cable")]
+            cable: self.cable,
+            #[cfg(feature = "mailer")]
+            mailer: self.mailer,
+            storage: Some(self.storage),
+            cache: Some(self.cache),
+            shared_store: Some(self.shared_store),
+        }
+    }
+}
+
+impl AppContextBuilder {
+    /// Set the background-queue provider (default: none).
+    pub fn queue_provider(mut self, queue_provider: Arc<bgworker::Queue>) -> Self {
+        self.queue_provider = Some(queue_provider);
+        self
+    }
+    /// Set the realtime cable provider (default: none).
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
+    pub fn cable(mut self, cable: Cable) -> Self {
+        self.cable = Some(cable);
+        self
+    }
+    /// Set the email sender (default: none).
+    #[cfg(feature = "mailer")]
+    pub fn mailer(mut self, mailer: EmailSender) -> Self {
+        self.mailer = Some(mailer);
+        self
+    }
+    /// Set the storage (default: single null driver).
+    pub fn storage(mut self, storage: Arc<Storage>) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+    /// Set the cache (default: null cache).
+    pub fn cache(mut self, cache: Arc<cache::Cache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+    /// Set the shared store (default: empty).
+    pub fn shared_store(mut self, shared_store: Arc<SharedStore>) -> Self {
+        self.shared_store = Some(shared_store);
+        self
+    }
+    /// Finalize the [`AppContext`], filling any unset optional component with a
+    /// no-op default.
+    #[must_use]
+    pub fn build(self) -> AppContext {
+        AppContext {
+            environment: self.environment,
+            #[cfg(feature = "with-db")]
+            db: self.db,
+            queue_provider: self.queue_provider,
+            #[cfg(feature = "cable")]
+            cable: self.cable,
+            config: self.config,
+            #[cfg(feature = "mailer")]
+            mailer: self.mailer,
+            storage: self
+                .storage
+                .unwrap_or_else(|| Storage::single(storage::drivers::null::new()).into()),
+            cache: self
+                .cache
+                .unwrap_or_else(|| cache::Cache::new(cache::drivers::null::new()).into()),
+            shared_store: self
+                .shared_store
+                .unwrap_or_else(|| Arc::new(SharedStore::default())),
+        }
+    }
 }
 
 /// A trait that defines hooks for customizing and extending the behavior of a
@@ -316,6 +488,7 @@ pub trait Hooks: Send {
     ///     })
     /// }
     /// ```
+    // buildcollab: `/_server` and `/_metrics` monitoring endpoints
     #[must_use]
     fn server_info_extras(_ctx: &AppContext) -> serde_json::Value {
         serde_json::Value::Null
@@ -340,6 +513,7 @@ pub trait Hooks: Send {
     ///     "# TYPE myapp_active_users gauge\nmyapp_active_users 42\n".to_string()
     /// }
     /// ```
+    // buildcollab: `/_server` and `/_metrics` monitoring endpoints
     #[must_use]
     fn metrics(_ctx: &AppContext) -> String {
         String::new()
@@ -355,14 +529,14 @@ pub trait Hooks: Send {
     ///
     /// With DB:
     /// ```rust,ignore
-    /// async fn boot(mode: StartMode, environment: &str, config: Config) -> Result<BootResult> {
+    /// async fn boot(mode: StartMode, environment: &Environment, config: Config) -> Result<BootResult> {
     ///     create_app::<Self, Migrator>(mode, environment, config).await
     /// }
     /// ````
     ///
     /// Without DB:
     /// ```rust,ignore
-    /// async fn boot(mode: StartMode, environment: &str, config: Config) -> Result<BootResult> {
+    /// async fn boot(mode: StartMode, environment: &Environment, config: Config) -> Result<BootResult> {
     ///     create_app::<Self>(mode, environment, config).await
     /// }
     /// ````
@@ -376,28 +550,35 @@ pub trait Hooks: Send {
     /// Start serving the Axum web application on the specified address and
     /// port.
     ///
+    /// On a shutdown signal this runs [`Hooks::on_shutdown`], then ends the
+    /// open streams of the shared store's
+    /// [`Broadcaster`](crate::controller::turbo::Broadcaster), if any, so
+    /// connected browsers do not keep the server from stopping, and (with the
+    /// `cable` feature) shuts the `Cable` down for the same reason. An
+    /// override should do the same.
+    ///
     /// # Returns
     /// A Result indicating success () or an error if the server fails to start.
     async fn serve(app: AxumRouter, ctx: &AppContext, serve_params: &ServeParams) -> Result<()> {
-        let listener = tokio::net::TcpListener::bind(&format!(
-            "{}:{}",
-            serve_params.binding, serve_params.port
-        ))
-        .await?;
-
-        let cloned_ctx = ctx.clone();
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
+        let ctx = ctx.clone();
+        serve_router(
+            app,
+            serve_params,
+            Box::pin(async move {
+                Self::on_shutdown(&ctx).await;
+                crate::controller::turbo::Broadcaster::shutdown_in(&ctx.shared_store);
+                // buildcollab: end open agent run streams (before the cable
+                // they may be listening on), then the cable's SSE / WebSocket
+                // streams and polling backends.
+                #[cfg(feature = "agui")]
+                crate::agui::shutdown(&ctx);
+                #[cfg(feature = "cable")]
+                if let Some(cable) = &ctx.cable {
+                    cable.shutdown();
+                }
+            }),
         )
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!("shutting down...");
-            Self::on_shutdown(&cloned_ctx).await;
-        })
-        .await?;
-
-        Ok(())
+        .await
     }
 
     /// Override and return `Ok(true)` to provide an alternative logging and
@@ -468,7 +649,7 @@ pub trait Hooks: Send {
     }
 
     /// Connects custom workers to the application using the provided
-    /// [`Processor`] and [`AppContext`].
+    /// [`Queue`] and [`AppContext`].
     async fn connect_workers(ctx: &AppContext, queue: &Queue) -> Result<()>;
 
     /// Registers realtime cable channels (`Channel` implementations) into
@@ -478,6 +659,8 @@ pub trait Hooks: Send {
     ///
     /// Default implementation is a no-op so apps that don't use cable
     /// don't need to override.
+    // buildcollab: realtime cable
+    #[cfg(feature = "cable")]
     async fn register_channels(_ctx: &AppContext, _registry: &mut ChannelRegistry) -> Result<()> {
         Ok(())
     }
@@ -496,6 +679,25 @@ pub trait Hooks: Send {
     /// Seeds the database with initial data.
     #[cfg(feature = "with-db")]
     async fn seed(_ctx: &AppContext, path: &Path) -> Result<()>;
+
+    /// Dumps database tables to YAML fixtures under `base`, the counterpart to
+    /// [`Hooks::seed`] used by `cargo loco db seed --dump`.
+    ///
+    /// The default implementation dumps every table via schema introspection
+    /// ([`crate::db::dump_tables`]). Override it to dump specific entities with
+    /// the typed, streaming [`crate::db::dump`] for full type fidelity and
+    /// bounded memory:
+    ///
+    /// ```ignore
+    /// async fn dump(ctx: &AppContext, base: &Path) -> Result<()> {
+    ///     db::dump::<users::ActiveModel>(&ctx.db, &base.join("users.yaml").to_string_lossy()).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    #[cfg(feature = "with-db")]
+    async fn dump(ctx: &AppContext, base: &Path) -> Result<()> {
+        crate::db::dump_tables(&ctx.db, base, None).await
+    }
 
     /// Called when the application is shutting down.
     /// This function allows users to perform any necessary cleanup or final
@@ -537,6 +739,36 @@ pub trait Initializer: Sync + Send {
     }
 }
 // </snip>
+
+/// Serves `app` until a shutdown signal arrives, then runs `on_shutdown`.
+///
+/// The default [`Hooks::serve`] calls this. It takes the hook as a boxed
+/// future so the server stack compiles once in Loco instead of once per app.
+///
+/// # Errors
+/// Fails if the listener cannot bind or the server fails.
+pub async fn serve_router(
+    app: AxumRouter,
+    serve_params: &ServeParams,
+    on_shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> Result<()> {
+    let listener =
+        tokio::net::TcpListener::bind(&format!("{}:{}", serve_params.binding, serve_params.port))
+            .await?;
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        tracing::info!("shutting down...");
+        on_shutdown.await;
+    })
+    .await?;
+
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -769,5 +1001,56 @@ mod tests {
             panic!("Removed non-cloneable option should be Some");
         }
         assert!(!ctx.shared_store.contains::<TestService>());
+    }
+
+    /// `after_context` is documented as the way to swap a component — storage,
+    /// most often — on the booted context. Since `AppContext` was sealed
+    /// `#[non_exhaustive]`, `AppContext { storage, ..ctx }` no longer compiles
+    /// in a user's app, and rebuilding from `AppContext::builder` silently
+    /// drops everything boot already attached. This asserts the round trip
+    /// keeps every component, so replacing one is not a way to lose the rest.
+    #[tokio::test]
+    async fn into_builder_carries_every_component_over() {
+        let mut ctx = get_app_context().await;
+        #[cfg(feature = "mailer")]
+        {
+            ctx.mailer = Some(crate::mailer::EmailSender::stub());
+        }
+        ctx.shared_store.insert(TestService {
+            name: "attached-at-boot".to_string(),
+            value: 7,
+        });
+
+        let before = ctx.clone();
+        let after = ctx
+            .into_builder()
+            .storage(Storage::single(storage::drivers::null::new()).into())
+            .build();
+
+        // The one component we asked to replace:
+        assert!(
+            !Arc::ptr_eq(&before.storage, &after.storage),
+            "storage should be the one we set"
+        );
+
+        // Everything else survives, by identity — not merely by being non-None.
+        assert!(
+            Arc::ptr_eq(&before.cache, &after.cache),
+            "cache was dropped"
+        );
+        assert!(
+            Arc::ptr_eq(&before.shared_store, &after.shared_store),
+            "shared store was dropped"
+        );
+        #[cfg(feature = "mailer")]
+        assert!(after.mailer.is_some(), "mailer was dropped");
+        assert_eq!(after.environment, before.environment);
+        assert!(
+            after
+                .shared_store
+                .get_ref::<TestService>()
+                .is_some_and(|service| service.value == 7),
+            "shared store contents were dropped"
+        );
     }
 }

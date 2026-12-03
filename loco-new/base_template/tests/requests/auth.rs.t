@@ -1,7 +1,6 @@
 use insta::{assert_debug_snapshot, with_settings};
 use loco_rs::testing::prelude::*;
 use {{settings.module_name}}::{app::App, models::users};
-use rstest::rstest;
 use serial_test::serial;
 
 use super::prepare_data;
@@ -32,13 +31,22 @@ async fn can_register() {
 
         let response = request.post("/api/auth/register").json(&payload).await;
         assert_eq!(response.status_code(), 200, "Register request should succeed");
-        let saved_user = users::Model::find_by_email(&ctx.db, email).await;
+        let saved_user = users::Model::find_by_email(&ctx.db, email)
+            .await
+            .expect("registration should have persisted a user");
 
-        with_settings!({
-            filters => cleanup_user_model()
-        }, {
-            assert_debug_snapshot!(saved_user);
-        });
+        // Snapshot only the fields this test is about, never the whole
+        // `Model` — see the note in `tests/models/users.rs`. Anything the
+        // snapshot does not cover, assert directly:
+        assert!(
+            saved_user.email_verification_token.is_some(),
+            "registration should issue an email verification token"
+        );
+        assert!(
+            saved_user.email_verified_at.is_none(),
+            "a freshly registered user is not verified yet"
+        );
+        assert_debug_snapshot!((saved_user.email, saved_user.name));
 
         let deliveries = ctx.mailer.unwrap().deliveries();
         assert_eq!(deliveries.count, 1, "Exactly one email should be sent");
@@ -52,12 +60,19 @@ async fn can_register() {
     .await;
 }
 
-#[rstest]
-#[case("login_with_valid_password", "12341234")]
-#[case("login_with_invalid_password", "invalid-password")]
 #[tokio::test]
 #[serial]
-async fn can_login_with_verify(#[case] test_name: &str, #[case] password: &str) {
+async fn can_login_with_verify_valid_password() {
+    can_login_with_verify("login_with_valid_password", "12341234").await;
+}
+
+#[tokio::test]
+#[serial]
+async fn can_login_with_verify_invalid_password() {
+    can_login_with_verify("login_with_invalid_password", "invalid-password").await;
+}
+
+async fn can_login_with_verify(test_name: &str, password: &str) {
     configure_insta!();
 
     request::<App, _, _>(|request, ctx| async move {
@@ -408,11 +423,12 @@ async fn can_resend_verification_email() {
             .await
             .expect("User should exist");
 
-        with_settings!({
-            filters => cleanup_user_model()
-        }, {
-            assert_debug_snapshot!("resend_verification_user", user);
-        });
+        // Narrowed on purpose — see the note in `tests/models/users.rs`.
+        assert!(
+            user.email_verification_token.is_some(),
+            "resending should leave a verification token on the user"
+        );
+        assert_debug_snapshot!("resend_verification_user", (user.email, user.name));
     }).await; 
 }
 

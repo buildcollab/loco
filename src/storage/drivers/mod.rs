@@ -1,8 +1,8 @@
-use std::path::Path;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+#[cfg(feature = "storage_opendal")]
 use opendal::Reader;
 
 #[cfg(feature = "storage_aws_s3")]
@@ -14,9 +14,34 @@ pub mod gcp;
 pub mod local;
 pub mod mem;
 pub mod null;
+#[cfg(feature = "storage_opendal")]
 pub mod opendal_adapter;
 
-use super::{stream::BytesStream, StorageResult};
+#[cfg(all(test, feature = "storage_aws_s3"))]
+mod aws_presign_tests;
+
+use super::{stream::BytesStream, StorageError, StorageResult};
+
+/// The key `path` names, spelled the way object stores spell it: no leading
+/// `/`, no empty segments, and a trailing `/` kept to mark a directory. The
+/// root is the empty key.
+pub(crate) fn normalize(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let path = path.trim();
+    let mut key = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    if path.ends_with('/') && !key.is_empty() {
+        key.push('/');
+    }
+    key
+}
+
+pub(crate) fn not_found(key: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotFound, format!("{key}: not found"))
+}
 
 #[derive(Debug)]
 pub struct UploadResponse {
@@ -24,26 +49,150 @@ pub struct UploadResponse {
     pub version: Option<String>,
 }
 
-/// TODO: Add more methods to `GetResponse` to read the content in different
-/// ways
+impl UploadResponse {
+    /// Builds an `UploadResponse` from upload metadata.
+    ///
+    /// Custom [`StoreDriver`] implementations use this to return the result of
+    /// an `upload` without relying on struct-literal construction, so the
+    /// fields can later evolve behind the constructor.
+    #[must_use]
+    pub fn new(e_tag: Option<String>, version: Option<String>) -> Self {
+        Self { e_tag, version }
+    }
+}
+
+/// A presigned HTTP request returned by [`StoreDriver::presign_get`] or
+/// [`StoreDriver::presign_put`].
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct PresignedRequest {
+    /// The HTTP method to use (e.g. `GET`, `PUT`).
+    pub method: http::Method,
+    /// The URI the client should send the request to.
+    pub uri: http::Uri,
+    /// Headers that must be included on the request.
+    pub headers: http::HeaderMap,
+}
+
+impl PresignedRequest {
+    /// Builds a `PresignedRequest`.
+    ///
+    /// Custom [`StoreDriver`] implementations use this to return a presigned
+    /// request without depending on `opendal` types.
+    #[must_use]
+    pub fn new(method: http::Method, uri: http::Uri, headers: http::HeaderMap) -> Self {
+        Self {
+            method,
+            uri,
+            headers,
+        }
+    }
+
+    /// The presigned URL as a string.
+    #[must_use]
+    pub fn url(&self) -> String {
+        self.uri.to_string()
+    }
+}
+
+/// Optional parameters for [`StoreDriver::presign_put`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct PresignPutOptions {
+    /// `Content-Type` header included in the signed request.
+    pub content_type: Option<String>,
+}
+
+/// A single entry returned by [`StoreDriver::list`] or [`StoreDriver::stat`].
+#[derive(Debug, Clone)]
+pub struct ListEntry {
+    /// The full path of the entry.
+    pub path: String,
+    /// Whether the entry is a directory (common prefix) rather than a file.
+    pub is_dir: bool,
+    /// The size in bytes of the entry, if known.
+    pub content_length: Option<u64>,
+    /// The last-modified time of the entry, if known.
+    pub last_modified: Option<chrono::DateTime<chrono::Utc>>,
+    /// The entity tag of the entry, if known.
+    pub etag: Option<String>,
+}
+
+impl ListEntry {
+    /// Builds a `ListEntry` from listing/stat metadata.
+    ///
+    /// Custom [`StoreDriver`] implementations use this to return listing/stat
+    /// results without relying on struct-literal construction, so the fields
+    /// can later evolve behind the constructor.
+    #[must_use]
+    pub fn new(
+        path: String,
+        is_dir: bool,
+        content_length: Option<u64>,
+        last_modified: Option<chrono::DateTime<chrono::Utc>>,
+        etag: Option<String>,
+    ) -> Self {
+        Self {
+            path,
+            is_dir,
+            content_length,
+            last_modified,
+            etag,
+        }
+    }
+}
+
+/// The response of a [`StoreDriver::get`] call.
 ///
-/// For example, we can read a specific range of bytes from the stream.
+/// Internally this is either an `OpenDAL` reader (used by the built-in,
+/// opendal-backed drivers) or an already-materialized byte buffer (used by
+/// custom [`StoreDriver`] implementations built via [`GetResponse::from_bytes`]).
+///
+/// TODO: Add more methods to `GetResponse` to read the content in different
+/// ways — e.g. read a specific range of bytes from an opendal-backed response.
 pub struct GetResponse {
-    stream: Reader,
+    inner: GetResponseInner,
+}
+
+enum GetResponseInner {
+    /// An opendal reader — the opendal-backed cloud drivers use this path.
+    #[cfg(feature = "storage_opendal")]
+    Reader(Reader),
+    /// A fully-materialized buffer — custom drivers built from bytes use this.
+    Bytes(Bytes),
 }
 
 impl GetResponse {
+    #[cfg(feature = "storage_opendal")]
     pub(crate) fn new(stream: Reader) -> Self {
-        Self { stream }
+        Self {
+            inner: GetResponseInner::Reader(stream),
+        }
     }
 
-    /// Read all content from the stream and return as `Bytes`.
+    /// Builds a `GetResponse` from an already-materialized byte buffer.
+    ///
+    /// This is the constructor for custom [`StoreDriver`] implementations: it
+    /// lets an external driver return content from `get` without depending on
+    /// `opendal` types. The built-in drivers use the opendal reader path.
+    #[must_use]
+    pub fn from_bytes(content: Bytes) -> Self {
+        Self {
+            inner: GetResponseInner::Bytes(content),
+        }
+    }
+
+    /// Read all content and return it as `Bytes`.
     ///
     /// # Errors
     ///
     /// Returns a `StorageError` with the reason for the failure.
     pub async fn bytes(&self) -> StorageResult<Bytes> {
-        Ok(self.stream.read(..).await?.to_bytes())
+        match &self.inner {
+            #[cfg(feature = "storage_opendal")]
+            GetResponseInner::Reader(reader) => Ok(reader.read(..).await?.to_bytes()),
+            GetResponseInner::Bytes(bytes) => Ok(bytes.clone()),
+        }
     }
 
     /// Convert the response into a streaming bytes reader.
@@ -55,7 +204,13 @@ impl GetResponse {
     ///
     /// Returns a `StorageError` if the stream cannot be created.
     pub async fn into_stream(self) -> StorageResult<BytesStream> {
-        BytesStream::from_reader(self.stream).await
+        match self.inner {
+            #[cfg(feature = "storage_opendal")]
+            GetResponseInner::Reader(reader) => BytesStream::from_reader(reader).await,
+            GetResponseInner::Bytes(bytes) => Ok(BytesStream::from_body_stream(
+                futures_util::stream::once(async move { Ok::<_, std::io::Error>(bytes) }),
+            )),
+        }
     }
 }
 
@@ -108,35 +263,65 @@ pub trait StoreDriver: Sync + Send {
     /// content.
     async fn exists(&self, path: &Path) -> StorageResult<bool>;
 
-    /// Returns a URL clients can `GET` to read the object at `path` —
-    /// signed with a TTL when the underlying store supports it (S3, GCS,
-    /// Azure), or a public/local-fs URL otherwise.
+    /// Lists entries whose paths start with the given prefix.
     ///
-    /// Drivers that don't expose any addressable URL must return
-    /// [`StorageError::NotSupported`] so callers can fall back to
-    /// proxying bytes through their own controller.
+    /// When `recursive` is `false`, only one level below `path` is listed,
+    /// with child prefixes returned as directory entries. When `recursive` is
+    /// `true`, all entries under `path` are listed.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::NotSupported`] for backends without a
-    /// URL concept (in-memory, null) and propagates underlying signing
-    /// errors otherwise.
-    async fn presign_read(&self, _path: &Path, _expire: Duration) -> StorageResult<String> {
-        Err(super::StorageError::NotSupported)
+    /// Returns a `StorageResult` with the listing operation's result.
+    async fn list(&self, path: &Path, recursive: bool) -> StorageResult<Vec<ListEntry>>;
+
+    /// Retrieves metadata for a single path without downloading its content.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `StorageResult` with the entry's metadata.
+    async fn stat(&self, path: &Path) -> StorageResult<ListEntry>;
+
+    /// Builds a presigned URL that lets a client `GET` the content at `path`
+    /// directly from the backing store, without proxying through the app.
+    ///
+    /// # Default Implementation
+    ///
+    /// Returns an error. Only backends that support presigning (e.g. S3,
+    /// Azure Blob, GCS) override this.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `StorageResult` if the driver doesn't support presigning or
+    /// the request could not be built.
+    async fn presign_get(&self, path: &Path, expire: Duration) -> StorageResult<PresignedRequest> {
+        let _ = (path, expire);
+        Err(StorageError::Any(
+            "presign_get is not supported by this storage driver".into(),
+        ))
     }
 
-    /// Returns a presigned URL clients can `PUT` to upload bytes
-    /// directly. Used for browser → S3 direct uploads. Drivers that
-    /// don't support direct uploads must return
-    /// [`StorageError::NotSupported`].
+    /// Builds a presigned URL that lets a client `PUT` content to `path`
+    /// directly on the backing store, without proxying through the app.
+    ///
+    /// # Default Implementation
+    ///
+    /// Returns an error. Only backends that support presigning (e.g. S3,
+    /// Azure Blob, GCS) override this.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::NotSupported`] for backends without
-    /// presigned-PUT support (local fs, in-memory, null) and propagates
-    /// underlying signing errors otherwise.
-    async fn presign_write(&self, _path: &Path, _expire: Duration) -> StorageResult<String> {
-        Err(super::StorageError::NotSupported)
+    /// Returns a `StorageResult` if the driver doesn't support presigning or
+    /// the request could not be built.
+    async fn presign_put(
+        &self,
+        path: &Path,
+        expire: Duration,
+        options: PresignPutOptions,
+    ) -> StorageResult<PresignedRequest> {
+        let _ = (path, expire, options);
+        Err(StorageError::Any(
+            "presign_put is not supported by this storage driver".into(),
+        ))
     }
 
     /// Retrieves content from the specified path and returns it as a stream.

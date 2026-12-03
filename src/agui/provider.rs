@@ -363,10 +363,10 @@ fn messages_to_json(system: &str, history: &[ChatMessage], cache_system: bool) -
 /// Interpret a message's stored `content`: a JSON array (a multimodal payload)
 /// is forwarded as structured content; anything else is plain text.
 fn content_value(content: &str) -> Value {
-    if content.trim_start().starts_with('[') {
-        if let Ok(v @ Value::Array(_)) = serde_json::from_str::<Value>(content) {
-            return v;
-        }
+    if content.trim_start().starts_with('[')
+        && let Ok(v @ Value::Array(_)) = serde_json::from_str::<Value>(content)
+    {
+        return v;
     }
     Value::String(content.to_string())
 }
@@ -436,11 +436,11 @@ impl StreamAssembler {
         if let Some(choice) = chunk.get("choices").and_then(|c| c.get(0)) {
             let delta = choice.get("delta").cloned().unwrap_or(Value::Null);
 
-            if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                if !content.is_empty() {
-                    self.text.push_str(content);
-                    deltas.push(AgentDelta::TextDelta(content.to_string()));
-                }
+            if let Some(content) = delta.get("content").and_then(Value::as_str)
+                && !content.is_empty()
+            {
+                self.text.push_str(content);
+                deltas.push(AgentDelta::TextDelta(content.to_string()));
             }
 
             // Some models (e.g. `nvidia/nemotron` behind `openrouter/free`) place
@@ -465,16 +465,16 @@ impl StreamAssembler {
                             .unwrap_or(0);
                     let entry = self.tool_calls.entry(index).or_default();
 
-                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                        if !id.is_empty() {
-                            entry.id = id.to_string();
-                        }
+                    if let Some(id) = tc.get("id").and_then(Value::as_str)
+                        && !id.is_empty()
+                    {
+                        entry.id = id.to_string();
                     }
                     let func = tc.get("function");
-                    if let Some(name) = func.and_then(|f| f.get("name")).and_then(Value::as_str) {
-                        if !name.is_empty() {
-                            entry.name = name.to_string();
-                        }
+                    if let Some(name) = func.and_then(|f| f.get("name")).and_then(Value::as_str)
+                        && !name.is_empty()
+                    {
+                        entry.name = name.to_string();
                     }
                     if !entry.started && !entry.id.is_empty() {
                         entry.started = true;
@@ -487,14 +487,13 @@ impl StreamAssembler {
                     if let Some(args) = func
                         .and_then(|f| f.get("arguments"))
                         .and_then(Value::as_str)
+                        && !args.is_empty()
                     {
-                        if !args.is_empty() {
-                            entry.args.push_str(args);
-                            deltas.push(AgentDelta::ToolCallArgsDelta {
-                                index,
-                                delta: args.to_string(),
-                            });
-                        }
+                        entry.args.push_str(args);
+                        deltas.push(AgentDelta::ToolCallArgsDelta {
+                            index,
+                            delta: args.to_string(),
+                        });
                     }
                 }
             }
@@ -653,7 +652,7 @@ pub struct RigProvider {
     api_key: String,
     base_url: String,
     model: String,
-    client: reqwest::Client,
+    client: reqwest013::Client,
     /// Tunables (headers, sampling params, caching, resiliency).
     config: RigConfig,
     /// The `response_format` as JSON text, sent as written (see
@@ -769,7 +768,10 @@ impl RigProvider {
         model: impl Into<String>,
         config: RigConfig,
     ) -> Self {
-        let client = reqwest::Client::builder()
+        // buildcollab: reqwest 0.13 is built `rustls-no-provider`; make sure
+        // rustls has Loco's ring provider as its default (see `tls_provider`).
+        crate::tls_provider::ensure_ring_provider();
+        let client = reqwest013::Client::builder()
             .connect_timeout(config.connect_timeout)
             .build()
             .unwrap_or_default();
@@ -849,10 +851,10 @@ impl RigProvider {
                 body[key.as_str()] = value.clone();
             }
         }
-        if self.response_format_text.is_none() {
-            if let Some(rf) = &self.config.response_format {
-                body["response_format"] = rf.clone();
-            }
+        if self.response_format_text.is_none()
+            && let Some(rf) = &self.config.response_format
+        {
+            body["response_format"] = rf.clone();
         }
         body
     }
@@ -868,12 +870,12 @@ impl RigProvider {
     }
 
     /// Attach auth + optional OpenRouter attribution headers.
-    fn prepare(&self, body: &Value, timeout: Option<Duration>) -> reqwest::RequestBuilder {
+    fn prepare(&self, body: &Value, timeout: Option<Duration>) -> reqwest013::RequestBuilder {
         let mut req = self
             .client
             .post(self.endpoint())
             .bearer_auth(&self.api_key)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest013::header::CONTENT_TYPE, "application/json")
             .body(self.encode(body));
         if let Some(referer) = &self.config.referer {
             req = req.header("HTTP-Referer", referer);
@@ -895,7 +897,7 @@ impl RigProvider {
         body: &Value,
         timeout: Option<Duration>,
         streaming: bool,
-    ) -> Result<reqwest::Response> {
+    ) -> Result<reqwest013::Response> {
         let mut attempt: u32 = 0;
         loop {
             debug!(
@@ -1088,12 +1090,12 @@ fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
 }
 
 /// Whether an HTTP status is worth retrying (rate limit or server error).
-fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+fn is_retryable_status(status: reqwest013::StatusCode) -> bool {
+    status == reqwest013::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
 /// Whether a transport error is transient (connect/timeout/request-send).
-fn is_retryable_err(e: &reqwest::Error) -> bool {
+fn is_retryable_err(e: &reqwest013::Error) -> bool {
     e.is_connect() || e.is_timeout() || e.is_request()
 }
 
@@ -1110,9 +1112,9 @@ fn backoff_delay(attempt: u32) -> Duration {
 }
 
 /// Parse a `Retry-After` header (delta-seconds form) into a duration.
-fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
+fn parse_retry_after(resp: &reqwest013::Response) -> Option<Duration> {
     resp.headers()
-        .get(reqwest::header::RETRY_AFTER)?
+        .get(reqwest013::header::RETRY_AFTER)?
         .to_str()
         .ok()?
         .trim()
@@ -1152,39 +1154,39 @@ fn parse_non_streaming(v: &Value) -> Result<TurnOutcome> {
         text = extract_reasoning(message).to_string();
     }
 
-    if let Some(tcs) = message.get("tool_calls").and_then(Value::as_array) {
-        if !tcs.is_empty() {
-            let calls = tcs
-                .iter()
-                .map(|tc| {
-                    let id = tc
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let func = tc.get("function");
-                    let name = func
-                        .and_then(|f| f.get("name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let args = func
-                        .and_then(|f| f.get("arguments"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("{}");
-                    ToolCallReq {
-                        id,
-                        name,
-                        arguments: parse_args(args),
-                    }
-                })
-                .collect();
-            return Ok(TurnOutcome::Tools {
-                calls,
-                usage,
-                partial_text: text,
-            });
-        }
+    if let Some(tcs) = message.get("tool_calls").and_then(Value::as_array)
+        && !tcs.is_empty()
+    {
+        let calls = tcs
+            .iter()
+            .map(|tc| {
+                let id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let func = tc.get("function");
+                let name = func
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let args = func
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
+                ToolCallReq {
+                    id,
+                    name,
+                    arguments: parse_args(args),
+                }
+            })
+            .collect();
+        return Ok(TurnOutcome::Tools {
+            calls,
+            usage,
+            partial_text: text,
+        });
     }
 
     Ok(TurnOutcome::Final { text, usage })
@@ -1243,14 +1245,15 @@ impl StubProvider {
             .iter()
             .any(|kw| last_user.contains(kw));
 
-        if last_is_user && write_intent {
-            if let Some(spec) = tools.iter().find(|t| t.kind == ToolKind::Write) {
-                return Plan::Tool {
-                    id: format!("call_stub_{}", spec.name),
-                    name: spec.name.clone(),
-                    args: json!({ "request": last_user }),
-                };
-            }
+        if last_is_user
+            && write_intent
+            && let Some(spec) = tools.iter().find(|t| t.kind == ToolKind::Write)
+        {
+            return Plan::Tool {
+                id: format!("call_stub_{}", spec.name),
+                name: spec.name.clone(),
+                args: json!({ "request": last_user }),
+            };
         }
         Plan::Text(self.canned())
     }
@@ -1418,6 +1421,17 @@ impl StubReplies {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    /// The LLM client (reqwest 0.13, `rustls-no-provider`) resolves rustls'
+    /// process-default provider, which must be Loco's ring even when the graph
+    /// also contains aws-lc-rs.
+    #[test]
+    fn http_client_builds_with_the_ring_tls_provider() {
+        crate::tls_provider::ensure_ring_provider();
+        reqwest013::Client::builder()
+            .build()
+            .expect("reqwest 0.13 client builds with the ring provider");
+    }
 
     #[test]
     fn history_from_parts_text_only_and_fallback() {
@@ -1744,7 +1758,7 @@ mod tests {
 
     #[test]
     fn retryable_status_classification() {
-        use reqwest::StatusCode;
+        use reqwest013::StatusCode;
         assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
         assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
         assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
@@ -1758,8 +1772,8 @@ mod tests {
         let d0 = backoff_delay(0).as_millis();
         let d1 = backoff_delay(1).as_millis();
         // Base grows ~2x per attempt (jitter is < 128ms, base starts at 500ms).
-        assert!(d0 >= 500 && d0 < 700);
-        assert!(d1 >= 1000 && d1 < 1200);
+        assert!((500..700).contains(&d0));
+        assert!((1000..1200).contains(&d1));
         // Capped at 8s + jitter regardless of attempt.
         assert!(backoff_delay(20).as_millis() <= 8_128);
     }

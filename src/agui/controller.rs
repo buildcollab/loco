@@ -501,14 +501,14 @@ pub fn routes_with_scope(registry: Arc<AgentRegistry>, scope: Arc<dyn ScopeResol
 use axum::response::Response;
 
 /// Wraps the [`Principal`] driving a run, extracted from a bearer JWT when the
-/// `auth_jwt` feature is on (missing/invalid token → an anonymous principal, so
+/// `auth` feature is on (missing/invalid token → an anonymous principal, so
 /// the routes are not force-authenticated). Apps can layer their own auth
 /// middleware over [`routes`] for stricter policies.
 struct PrincipalExtract(Principal);
 
 /// The [`Principal`] a request's bearer JWT identifies, or the anonymous
 /// principal when the token is missing or invalid.
-#[cfg(feature = "auth_jwt")]
+#[cfg(feature = "auth")]
 pub(crate) fn principal_from_parts(
     parts: &axum::http::request::Parts,
     ctx: &AppContext,
@@ -537,7 +537,7 @@ pub(crate) fn principal_from_parts(
     }
 }
 
-#[cfg(feature = "auth_jwt")]
+#[cfg(feature = "auth")]
 impl<S> axum::extract::FromRequestParts<S> for PrincipalExtract
 where
     AppContext: axum::extract::FromRef<S>,
@@ -557,7 +557,7 @@ where
     }
 }
 
-#[cfg(not(feature = "auth_jwt"))]
+#[cfg(not(feature = "auth"))]
 impl<S> axum::extract::FromRequestParts<S> for PrincipalExtract
 where
     S: Send + Sync,

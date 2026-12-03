@@ -5,7 +5,15 @@
 // to the Rust environment, GitHub actions, and formatting settings.
 
 gen.copy_template(".github/workflows/ci.yaml.t");     // Actions ci template
-gen.copy_files([".gitignore", ".rustfmt.toml", "README.md"]);
+gen.copy_files([".gitignore", ".rustfmt.toml", "README.md", "AGENTS.md"]);
+
+// The `loco` agent skill: doctrine, the generated API index, and task recipes.
+// Kept in sync with the repo's `skills/loco/` by `cargo xtask agent-skill` —
+// never edit the copy under `base_template/` directly.
+// Shipped twice from the one source tree: Claude Code reads `.claude/skills/`,
+// while Zed, Cursor and other Agent Skills clients read `.agents/skills/`.
+gen.copy_dir(".claude");
+gen.copy_dir_to(".claude/skills", ".agents/skills");
 
 gen.copy_template_dir(".cargo");
 
@@ -46,7 +54,7 @@ gen.copy_template("tests/tasks/mod.rs.t");          // Tasks tests module
 // =====================
 gen.copy_template("config/development.yaml.t");     // Development config template
 gen.copy_template("config/test.yaml.t");            // Test config template
-gen.copy_file("config/production.yaml");            // Production config
+gen.copy_template("config/production.yaml.t");      // Production config template
 
 // =====================
 // Database-Related Files
@@ -55,6 +63,13 @@ if db {
    // Database migrations configuration and setup
     gen.copy_template("migration/Cargo.toml.t");                  // Database migrations Cargo configuration
     gen.copy_template("migration/src/lib.rs.t");                  // Database migrations library
+
+    // Typed JSON API contract (Page<T>, ApiError). Present for every db app —
+    // the scaffolded API controller imports `Page` and `ApiError` whatever the
+    // frontend choice — but `common.rs` is a template because `#[ts(export)]`
+    // must only appear when there is a `frontend/` to export into.
+    gen.copy_file("src/dtos/mod.rs");
+    gen.copy_template("src/dtos/common.rs.t");
 
     // Entity modules for database models
     gen.copy_template("src/models/_entities/mod.rs.t");            // Root module for database entities
@@ -69,7 +84,8 @@ if db {
         gen.copy_file("migration/src/m20220101_000001_users.rs");  // Users migration file
         gen.copy_file("src/models/_entities/users.rs");             // Users entity definition
         gen.copy_file("src/models/users.rs");                      // Users model logic
-         gen.copy_file("src/tasks/user_create.rs");                      
+        gen.copy_file("src/tasks/user_create.rs");
+        gen.copy_file("src/tasks/user_delete.rs");
 
         // Fixtures and test setup for authentication
         gen.copy_dir("src/fixtures");                              // Database fixtures directory
@@ -78,7 +94,8 @@ if db {
         gen.copy_dir("tests/models/snapshots");                    // Test snapshots for models
         gen.copy_template("tests/models/users.rs.t");              // User model test template
         gen.copy_template("tests/requests/prepare_data.rs.t");     // Data preparation template for tests
-        gen.copy_template("tests/tasks/user_create.rs.t");     
+        gen.copy_template("tests/tasks/user_create.rs.t");
+        gen.copy_template("tests/tasks/user_delete.rs.t");
 
     }
    
@@ -123,15 +140,17 @@ gen.copy_dir("tests/workers");                   // Workers test directory
 gen.copy_file("src/workers/downloader.rs");
 
 // =====================
-// Realtime cable channels (WebSocket / SSE)
-// =====================
-gen.copy_template("src/channels/mod.rs.t");      // Channels module placeholder
-
-// =====================
 // Server side
 // =====================
 if settings.asset?.is_server_side ?? false {
     gen.copy_dir("assets");                        // Static assets directory
+    gen.copy_dir("tests/views");                   // Server-side view rendering tests
+
+    // Something has to actually serve the shipped template. Without these the
+    // app has `assets/views/home/hello.html` and a test that renders it, but
+    // no route pointing at it, so `/` is a 404 in a server-side app.
+    gen.copy_file("src/controllers/page.rs");      // Root page controller
+    gen.copy_template("tests/requests/page.rs.t"); // Request test for the root page
 }
 
 // =====================

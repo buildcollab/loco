@@ -1,0 +1,83 @@
+:root {
+  --paper:#FBF6EC; --paper-2:#F4ECDD; --card:#FFFDF8;
+  /* --read: the long-form READING surface (docs content, blog article body).
+     A WARM near-white: bright enough to read as "white" (L~99%) but sitting on
+     the same warm hue as --paper (R>G>B, spread ~11) so it harmonizes with the
+     cream chrome instead of reading as a cold neutral-white island. The warm
+     --paper stays on the nav/sidebar/marketing chrome around it. */
+  --read:#FFFBF3;
+  /* Every warm neutral below shares ONE hue (~83° OKLCH) with the paper family
+     above, so background and text have the same cream undertone. Values were
+     hue-unified at fixed lightness/chroma — contrast is unchanged, only the
+     undertone. --red/--red-ink are the deliberate off-hue accent (~31°). */
+  --ink:#1B1812; --ink-2:#585247; --ink-3:#888071; --line:#E7DDCB;
+  --red:#FC3820; --red-ink:#D82A12;
+  --code-bg:#FFFDF8; --code-bar:#F4ECDD; --code-border:#D9CDBB;
+  --code-fg:#2E2921; --code-muted:#756D61; --code-comment:#6D665C;
+  --code-success:#39752C; --code-keyword:#B52F1C; --code-string:#4B721D;
+  --code-type:#315F8E; --code-function:#8A5B00; --code-number:#995124;
+  --code-shadow:rgba(28, 23, 18, 0.24);
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,system-ui,sans-serif;
+  --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,monospace;
+  /* Whiteboard-marker annotation. Deliberately OFF the cream/red palette:
+     the point of the hero note is that it reads as something scrawled on
+     afterwards, which only works if it is visibly not brand ink. */
+  --marker:#2A6F97;
+  --hand:"Caveat","Segoe Print","Bradley Hand",cursive;
+}
+
+/* Caveat — a handwriting face designed for short annotations, which is
+   exactly this one use. Self-hosted: the site makes no third-party font
+   requests today and this is not worth starting one for. Latin subset only,
+   variable 400–700, ~73KB, and it only downloads on pages that actually
+   render the annotation.
+
+   A system cursive stack was tried first and looked wrong — the OS faces that
+   survive that fallback chain are rounded display fonts, so the note read as
+   a stiff label rather than something written by hand. */
+@font-face {
+  font-family: "Caveat";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/caveat-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+2074, U+20AC, U+2122, U+2191,
+    U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* Browser-native cross-document view transitions. This is Astro's low-overhead
+   path for smoothing multi-page (MPA) navigation — it "simply adds animations"
+   without turning the site into an SPA, adding JS, or requiring script re-init
+   (that's <ClientRouter />, which we deliberately DON'T use). Paired with the
+   built-in `prefetch` (astro.config.mjs), sidebar/nav clicks cross-fade instead
+   of flashing a cold page load. Lives in tokens.css because it's the only
+   stylesheet loaded on EVERY page (both the marketing bundle via global.css and
+   the docs bundle via starlight.css) — a cross-document transition must be
+   declared on both the outgoing and incoming document to fire. Browsers without
+   support fall back to today's instant navigation. */
+@view-transition { navigation: auto; }
+:root[data-theme="dark"] {
+  --paper:#16130D; --paper-2:#1D1912; --card:#201B13; --read:#16130D;
+  --ink:#F1E9DC; --ink-2:#C1B7A5; --ink-3:#8B8170; --line:#312A1E;
+  --red:#FF5A3D; --red-ink:#FF7355;
+  --marker:#7FC2E8;
+  --code-bg:#1B1512; --code-bar:#241D19; --code-border:#2A2320;
+  --code-fg:#E9DDCF; --code-muted:#A89A8C; --code-comment:#7D7266;
+  --code-success:#89D185; --code-keyword:#FF8F6B; --code-string:#C3E88D;
+  --code-type:#82AAFF; --code-function:#FFD479; --code-number:#F5B784;
+  --code-shadow:rgba(28, 23, 18, 0.5);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper:#16130D; --paper-2:#1D1912; --card:#201B13; --read:#16130D;
+    --ink:#F1E9DC; --ink-2:#C1B7A5; --ink-3:#8B8170; --line:#312A1E;
+    --red:#FF5A3D; --red-ink:#FF7355;
+    --marker:#7FC2E8;
+    --code-bg:#1B1512; --code-bar:#241D19; --code-border:#2A2320;
+    --code-fg:#E9DDCF; --code-muted:#A89A8C; --code-comment:#7D7266;
+    --code-success:#89D185; --code-keyword:#FF8F6B; --code-string:#C3E88D;
+    --code-type:#82AAFF; --code-function:#FFD479; --code-number:#F5B784;
+    --code-shadow:rgba(28, 23, 18, 0.5);
+  }
+}

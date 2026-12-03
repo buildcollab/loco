@@ -2,14 +2,26 @@
 {% set struct_name = module_name | pascal_case -%}
 to: "src/channels/{{module_name}}.rs"
 skip_exists: true
-message: "A channel `{{struct_name}}` was added. Mount it on a route, e.g. `Routes::new().add(\"/cable/{{module_name}}\", get(loco_rs::cable::transport::ws_handler::<crate::channels::{{module_name}}::{{struct_name}}>))`."
+message: |
+  A channel `{{struct_name}}` was added under `src/channels/`.
+
+  Next steps:
+    1. Enable the `cable` feature (or a backend: `cable_pg`, `cable_sqlt`,
+       `cable_redis`, `cable_pgmq`) on loco-rs in Cargo.toml.
+    2. Add a `cable:` section to config/*.yaml, e.g. `cable: { kind: InMem }`.
+    3. Mount it on a route:
+         Routes::new().add(
+             "/cable/{{module_name}}",
+             get(loco_rs::cable::transport::ws_handler::<crate::channels::{{module_name}}::{{struct_name}}>),
+         )
 injections:
-- into: "src/channels/mod.rs"
-  append: true
-  content: "pub mod {{ module_name }};"
-- into: src/app.rs
-  after: "fn register_channels"
-  content: "        registry.register(\"{{module_name}}\", crate::channels::{{module_name}}::{{struct_name}}::default());"---
+- into: src/channels/mod.rs
+  after: "// channels-mod-inject"
+  content: "pub mod {{module_name}};"
+- into: src/channels/mod.rs
+  after: "// channels-register-inject"
+  content: "    registry.register(\"{{module_name}}\", {{module_name}}::{{struct_name}}::default());"
+---
 use loco_rs::prelude::*;
 
 /// `{{struct_name}}` realtime channel.

@@ -25,14 +25,23 @@ pub struct RedisPubSub {
     /// Used for `PUBLISH` only — subscribe needs a dedicated connection.
     /// Reconnects by itself after a dropped connection.
     publisher: ConnectionManager,
+    /// Parent of every subscription's token; cancelled by `shutdown`.
+    shutdown: CancellationToken,
 }
 
 impl RedisPubSub {
     pub async fn connect(cfg: &RedisCableConfig) -> Result<Arc<Self>> {
-        crate::redis_tls::ensure_crypto_provider();
+        // `rediss://` resolves rustls' process-default provider: make it ring
+        // (what `redis_tls` compiles in) rather than leave it ambiguous.
+        #[cfg(feature = "redis_tls")]
+        crate::tls_provider::ensure_ring_provider();
         let client = Client::open(cfg.uri.as_str()).map_err(Error::wrap)?;
         let publisher = client.get_connection_manager().await.map_err(Error::wrap)?;
-        Ok(Arc::new(Self { client, publisher }))
+        Ok(Arc::new(Self {
+            client,
+            publisher,
+            shutdown: CancellationToken::new(),
+        }))
     }
 }
 
@@ -52,7 +61,7 @@ impl PubSub for RedisPubSub {
         // requires this. The first connection is made here so a
         // misconfiguration is reported to the caller.
         let first = self.client.get_async_pubsub().await.map_err(Error::wrap)?;
-        let cancel = CancellationToken::new();
+        let cancel = self.shutdown.child_token();
         let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
         let topic_owned = topic.to_string();
         let cancel_for_task = cancel.clone();
@@ -112,6 +121,17 @@ impl PubSub for RedisPubSub {
         });
 
         Ok(Subscription::new(rx, RedisDropGuard { cancel }))
+    }
+
+    fn shutdown(&self) {
+        // Each subscription task ends and drops its sender.
+        self.shutdown.cancel();
+    }
+}
+
+impl Drop for RedisPubSub {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
     }
 }
 

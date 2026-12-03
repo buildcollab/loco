@@ -8,7 +8,7 @@ use rstest::rstest;
 use crate::infra_cfg;
 
 macro_rules! configure_insta {
-    ($($expr:expr),*) => {
+    ($($expr:expr_2021),*) => {
         let mut settings = insta::Settings::clone_current();
         settings.set_prepend_module_to_snapshot(false);
         settings.set_snapshot_suffix("middlewares");
@@ -39,7 +39,7 @@ async fn panic(#[case] enable: bool) {
     if enable {
         let res = res.expect("valid response");
         assert_debug_snapshot!(
-            format!("panic"),
+            "panic".to_string(),
             (res.status().to_string(), res.text().await)
         );
     } else {
@@ -81,11 +81,113 @@ async fn etag(#[case] enable: bool) {
     handle.abort();
 }
 
-#[rstest]
-#[case(true, "remote: 51.50.51.50")]
-#[case(false, "--")]
+/// A 304 is still a response to a request that may carry a rotated session or
+/// remember-me cookie; dropping `Set-Cookie` there loses the rotation.
 #[tokio::test]
-async fn remote_ip(#[case] enable: bool, #[case] expected: &str) {
+async fn etag_not_modified_keeps_set_cookie() {
+    async fn action() -> Result<Response> {
+        let mut res = format::render().etag("loco-etag")?.text("content")?;
+        res.headers_mut().append(
+            axum::http::header::SET_COOKIE,
+            "a=1; Path=/".parse().unwrap(),
+        );
+        res.headers_mut().append(
+            axum::http::header::SET_COOKIE,
+            "b=2; Path=/".parse().unwrap(),
+        );
+        Ok(res)
+    }
+
+    let mut ctx: AppContext = tests_cfg::app::get_app_context().await;
+    ctx.config.server.middlewares.etag = Some(middleware::etag::Etag { enable: true });
+
+    let port = get_available_port().await;
+    let handle = infra_cfg::server::start_with_route(ctx, "/", get(action), Some(port)).await;
+
+    let res = reqwest::Client::new()
+        .get(get_base_url_port(port))
+        .header("if-none-match", "loco-etag")
+        .send()
+        .await
+        .expect("response");
+
+    assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+    let cookies: Vec<_> = res
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(cookies, ["a=1; Path=/", "b=2; Path=/"]);
+
+    handle.abort();
+}
+
+/// A 304 that sets a cookie is private; an existing `private`/`no-store` stays.
+#[rstest]
+#[case(None, "private")]
+#[case(Some("max-age=60"), "max-age=60, private")]
+#[case(Some("no-store"), "no-store")]
+#[case(Some("private, max-age=5"), "private, max-age=5")]
+#[tokio::test]
+async fn etag_not_modified_with_a_cookie_is_private(
+    #[case] cache_control: Option<&'static str>,
+    #[case] expected: &str,
+) {
+    let action = move || async move {
+        let mut res = format::render().etag("loco-etag")?.text("content")?;
+        res.headers_mut().append(
+            axum::http::header::SET_COOKIE,
+            "a=1; Path=/".parse().unwrap(),
+        );
+        if let Some(v) = cache_control {
+            res.headers_mut()
+                .insert(axum::http::header::CACHE_CONTROL, v.parse().unwrap());
+        }
+        Ok::<_, loco_rs::Error>(res)
+    };
+
+    let mut ctx: AppContext = tests_cfg::app::get_app_context().await;
+    ctx.config.server.middlewares.etag = Some(middleware::etag::Etag { enable: true });
+
+    let port = get_available_port().await;
+    let handle = infra_cfg::server::start_with_route(ctx, "/", get(action), Some(port)).await;
+
+    let res = reqwest::Client::new()
+        .get(get_base_url_port(port))
+        .header("if-none-match", "loco-etag")
+        .send()
+        .await
+        .expect("response");
+
+    assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(res.headers()["cache-control"], expected);
+
+    handle.abort();
+}
+
+#[rstest]
+// Enabled with the default `RightmostXForwardedFor` source: the rightmost
+// (last) value of `X-Forwarded-For` is taken verbatim, with **no**
+// trusted-proxy CIDR skipping (that behavior no longer exists) — so the
+// last hop (`192.1.1.1` here) wins, even though the old middleware would
+// have treated it as a trusted proxy and skipped it.
+#[case(true, None, "remote: 192.1.1.1")]
+// Configuring an alternative source picks a different header entirely.
+#[case(
+    true,
+    Some(middleware::remote_ip::ClientIpSource::XRealIp),
+    "remote: 9.9.9.9"
+)]
+// Disabled: no `ClientIpSource` extension is inserted into the router at
+// all, so the extractor resolves to `RemoteIP::None`.
+#[case(false, None, "--")]
+#[tokio::test]
+async fn remote_ip(
+    #[case] enable: bool,
+    #[case] source: Option<middleware::remote_ip::ClientIpSource>,
+    #[case] expected: &str,
+) {
     #[allow(clippy::items_after_statements)]
     async fn action(remote_ip: RemoteIP) -> Result<Response> {
         format::text(&remote_ip.to_string())
@@ -93,10 +195,14 @@ async fn remote_ip(#[case] enable: bool, #[case] expected: &str) {
 
     let mut ctx: AppContext = tests_cfg::app::get_app_context().await;
 
-    ctx.config.server.middlewares.remote_ip = Some(middleware::remote_ip::RemoteIpMiddleware {
+    let mut middleware_config = middleware::remote_ip::RemoteIpMiddleware {
         enable,
-        trusted_proxies: Some(vec!["192.1.1.1/8".to_string()]),
-    });
+        ..Default::default()
+    };
+    if let Some(source) = source {
+        middleware_config.source = source;
+    }
+    ctx.config.server.middlewares.remote_ip = Some(middleware_config);
 
     let port = get_available_port().await;
     let handle = infra_cfg::server::start_with_route(ctx, "/", get(action), Some(port)).await;
@@ -106,6 +212,10 @@ async fn remote_ip(#[case] enable: bool, #[case] expected: &str) {
         .header(
             "x-forwarded-for",
             reqwest::header::HeaderValue::from_static("51.50.51.50,192.1.1.1"),
+        )
+        .header(
+            "x-real-ip",
+            reqwest::header::HeaderValue::from_static("9.9.9.9"),
         )
         .send()
         .await
@@ -306,6 +416,60 @@ async fn static_assets() {
     handle.abort();
 }
 
+/// An SPA mounted at `/app` works next to the app's own routes: built files
+/// get an immutable cache, client-side routes get `index.html` with
+/// `no-cache`, and a missing asset is a real 404.
+#[tokio::test]
+async fn spa() {
+    async fn action() -> Result<Response> {
+        format::json("api")
+    }
+
+    let tree = tree_fs::TreeBuilder::default()
+        .drop(true)
+        .add("frontend/dist/index.html", "<h1>shell</h1>")
+        .add("frontend/dist/assets/app-abc123.js", "console.log(1)")
+        .create()
+        .expect("create build folder");
+
+    let mut ctx: AppContext = tests_cfg::app::get_app_context().await;
+    ctx.config.server.middlewares.spa = Some(middleware::spa::Spa {
+        enable: true,
+        uri: "/app".to_string(),
+        path: tree.root.join("frontend").join("dist"),
+        ..Default::default()
+    });
+
+    let port = get_available_port().await;
+    let handle = infra_cfg::server::start_with_route(ctx, "/api", get(action), Some(port)).await;
+    let base = get_base_url_port(port);
+
+    let res = reqwest::get(format!("{base}app/assets/app-abc123.js"))
+        .await
+        .expect("valid response");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["cache-control"], middleware::spa::IMMUTABLE);
+
+    let res = reqwest::get(format!("{base}app/posts/42"))
+        .await
+        .expect("valid response");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["cache-control"], middleware::spa::NO_CACHE);
+    assert_eq!(res.text().await.expect("text response"), "<h1>shell</h1>");
+
+    let res = reqwest::get(format!("{base}app/assets/missing.js"))
+        .await
+        .expect("valid response");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    let res = reqwest::get(format!("{base}api"))
+        .await
+        .expect("valid response");
+    assert_eq!(res.text().await.expect("text response"), "\"api\"");
+
+    handle.abort();
+}
+
 #[rstest]
 #[case(None, None)]
 #[case(Some("empty".to_string()), None)]
@@ -362,6 +526,7 @@ async fn secure_headers(
 #[case(None, false, None)]
 #[case(Some(StatusCode::BAD_REQUEST), false, None)]
 #[case(None, true, None)]
+#[case(Some(StatusCode::GONE), true, None)]
 #[case(None, false, Some("text fallback response".to_string()))]
 #[tokio::test]
 async fn fallback(
@@ -412,10 +577,11 @@ async fn fallback(
         .await
         .expect("valid response");
 
-    if let Some(code) = code {
-        assert_eq!(res.status(), code);
-    } else {
-        assert_eq!(res.status(), StatusCode::OK);
+    // A file fallback answers with the configured code too, not the 200
+    // that serving a found file would give.
+    assert_eq!(res.status(), code.unwrap_or(StatusCode::NOT_FOUND));
+    if maybe_file.is_some() {
+        assert_eq!(res.headers()["content-type"], "text/html");
     }
 
     let response_text = res.text().await.expect("response text");
@@ -454,6 +620,54 @@ async fn powered_by_header(#[case] ident: Option<String>) {
     } else {
         assert_eq!(header_value.to_str().expect("value"), "loco.rs");
     }
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn respond_to_json_paths() {
+    async fn action(Format(respond_to): Format) -> Result<Response> {
+        format::respond_to(&respond_to)
+            .html(|| format::html("<p>post</p>"))
+            .json(|| format::json(serde_json::json!({ "id": 1 })))
+            .render()
+    }
+
+    let mut ctx: AppContext = tests_cfg::app::get_app_context().await;
+    ctx.config.server.middlewares.respond_to = Some(middleware::respond_to::Config {
+        enable: true,
+        prefix: Some("/api".to_string()),
+        extension: true,
+        sign_in_path: None,
+    });
+
+    let port = get_available_port().await;
+    let handle =
+        infra_cfg::server::start_with_route(ctx, "/posts/{id}", get(action), Some(port)).await;
+    let base = get_base_url_port(port);
+    let client = reqwest::Client::new();
+    let fetch = |path: &str| {
+        client
+            .get(format!("{base}{}", path.trim_start_matches('/')))
+            .header("accept", "text/html")
+            .send()
+    };
+
+    let res = fetch("/posts/1").await.expect("response");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers().contains_key("x-powered-by"));
+    assert_eq!(res.text().await.expect("body"), "<p>post</p>");
+
+    for path in ["/posts/1.json", "/api/posts/1"] {
+        let res = fetch(path).await.expect("response");
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        assert_eq!(res.text().await.expect("body"), r#"{"id":1}"#, "{path}");
+    }
+
+    // The fallback page for a missing route comes back as JSON.
+    let res = fetch("/api/nope").await.expect("response");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(res.text().await.expect("body"), r#"{"error":"not_found"}"#);
 
     handle.abort();
 }

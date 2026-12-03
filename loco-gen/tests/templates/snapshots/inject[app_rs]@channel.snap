@@ -1,0 +1,23 @@
+---
+source: loco-gen/tests/templates/channel.rs
+expression: "fs::read_to_string(src.join(\"app.rs\")).expect(\"app.rs\")"
+---
+
+use loco_rs::prelude::*;
+
+pub struct App;
+
+#[async_trait]
+impl Hooks for App {
+    /// Registers the realtime cable channels (`cargo loco generate channel <name>`).
+    async fn register_channels(
+        _ctx: &AppContext,
+        registry: &mut loco_rs::cable::ChannelRegistry,
+    ) -> Result<()> {
+        crate::channels::register(registry);
+        Ok(())
+    }
+    fn app_name() -> &'static str {
+        env!("CARGO_CRATE_NAME")
+    }
+}

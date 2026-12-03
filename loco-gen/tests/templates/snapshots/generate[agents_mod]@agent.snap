@@ -14,6 +14,7 @@ expression: "fs::read_to_string(agents_path.join(\"mod.rs\")).expect(\"agents/mo
 
 // Per-agent modules (added by the generator):
 // agents-mod-inject (do not remove)
+pub mod support;
 
 use loco_rs::agui::AgentRegistry;
 
@@ -24,5 +25,6 @@ pub fn registry() -> AgentRegistry {
     #[allow(unused_mut)]
     let mut registry = AgentRegistry::new();
     // agents-register-inject (do not remove)
+    registry.register(support::SupportAgent);
     registry
 }

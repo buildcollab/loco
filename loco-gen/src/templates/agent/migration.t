@@ -96,7 +96,7 @@ impl MigrationTrait for Migration {
                 ("pid", ColType::UuidUniq),
                 // Optional message this item is attached to (message-scoped
                 // context / attachments). NULL = conversation-scoped.
-                ("message_id", ColType::IntegerNull),
+                ("message_id", ColType::BigIntegerNull),
                 ("kind", ColType::String),
                 ("name", ColType::String),
                 ("reference", ColType::StringNull),
@@ -140,7 +140,7 @@ impl MigrationTrait for Migration {
                 ("id", ColType::PkAuto),
                 ("pid", ColType::UuidUniq),
                 ("scope", ColType::JsonBinaryNull),
-                ("conversation_id", ColType::IntegerNull),
+                ("conversation_id", ColType::BigIntegerNull),
                 ("kind", ColType::StringNull),
                 ("content", ColType::Text),
                 ("embedding", ColType::JsonBinaryNull),
@@ -160,7 +160,7 @@ impl MigrationTrait for Migration {
                 ("id", ColType::PkAuto),
                 ("pid", ColType::UuidUniq),
                 ("run_id", ColType::StringUniq),
-                ("conversation_id", ColType::IntegerNull),
+                ("conversation_id", ColType::BigIntegerNull),
                 ("status", ColType::String),
                 ("cancel_requested", ColType::BooleanWithDefault(false)),
                 // The run so far as a compacted list of its events (what a late

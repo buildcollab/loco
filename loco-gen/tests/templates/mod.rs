@@ -1,12 +1,19 @@
 #[cfg(feature = "with-db")]
 mod agent;
+mod anchors;
+mod channel;
 mod controller;
 mod deployment;
+#[cfg(feature = "with-db")]
+mod idempotency;
+mod links;
 mod mailer;
 #[cfg(feature = "with-db")]
 mod migration;
 #[cfg(feature = "with-db")]
 mod model;
+mod notifier;
+mod oauth;
 #[cfg(feature = "with-db")]
 mod scaffold;
 mod scheduler;

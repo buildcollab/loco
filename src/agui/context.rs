@@ -212,7 +212,7 @@ pub struct ToolContext {
     /// Public id of the conversation (AG-UI `thread_id`).
     pub thread_id: String,
     /// Numeric id of the conversation (for store/artifact scoping).
-    pub conversation_id: i32,
+    pub conversation_id: i64,
     /// The run id (AG-UI `run_id`).
     pub run_id: String,
     /// The persisted tenancy value (org/project/...), read from the conversation

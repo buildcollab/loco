@@ -87,21 +87,11 @@ pub mod test_db {
         pub updated_at: DateTime,
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, DeriveIden)]
     pub enum Loco {
         Table,
         Id,
         Name,
-    }
-
-    impl Iden for Loco {
-        fn unquoted(&self) -> &str {
-            match self {
-                Self::Table => "loco",
-                Self::Id => "id",
-                Self::Name => "name",
-            }
-        }
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -145,7 +135,7 @@ impl Hooks for AppHook {
         environment: &Environment,
         config: Config,
     ) -> Result<BootResult> {
-        create_app::<Self, Migrator>(mode, environment, config).await
+        Box::pin(create_app::<Self, Migrator>(mode, environment, config)).await
     }
 
     async fn connect_workers(_ctx: &AppContext, _q: &Queue) -> Result<()> {

@@ -27,7 +27,7 @@ pub fn builtin_context_tools() -> Tools {
     Tools::new().with(ListContext).with(ReadContext)
 }
 
-fn require_ctx(ctx: &ToolContext) -> Result<(&sea_orm::DatabaseConnection, i32)> {
+fn require_ctx(ctx: &ToolContext) -> Result<(&sea_orm::DatabaseConnection, i64)> {
     let db = ctx
         .app()
         .map(|a| &a.db)

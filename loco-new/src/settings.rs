@@ -42,7 +42,17 @@ impl From<DBOption> for Option<Db> {
 
 impl From<BackgroundOption> for Option<Background> {
     fn from(bg: BackgroundOption) -> Self {
-        Some(Background { kind: bg })
+        let (mode, queue_kind) = match bg {
+            BackgroundOption::Async => ("BackgroundAsync", ""),
+            BackgroundOption::QueueRedis => ("BackgroundQueue", "Redis"),
+            BackgroundOption::QueuePostgres => ("BackgroundQueue", "Postgres"),
+            BackgroundOption::QueueSqlite => ("BackgroundQueue", "Sqlite"),
+            BackgroundOption::Blocking => ("ForegroundBlocking", ""),
+        };
+        Some(Background {
+            mode: mode.to_string(),
+            queue_kind: queue_kind.to_string(),
+        })
     }
 }
 
@@ -59,15 +69,24 @@ impl Settings {
     /// Creates a new [`Settings`] instance based on prompt selections.
     #[must_use]
     pub fn from_wizard(package_name: &str, prompt_selection: &wizard::Selections, os: OS) -> Self {
-        let features = if prompt_selection.db.enable() {
-            Features::default()
-        } else {
-            let mut features = Features::disable_features();
-            if matches!(prompt_selection.background, wizard::BackgroundOption::Queue) {
-                features.names.push("bg_redis".to_string());
-            }
-            features
+        let mut features = match prompt_selection.db {
+            DBOption::Sqlite => Features::defaults_without("db-postgres"),
+            DBOption::Postgres => Features::defaults_without("db-sqlite"),
+            DBOption::None => Features::disable_features(),
         };
+
+        match prompt_selection.background {
+            BackgroundOption::QueueRedis => features.add("worker_redis"),
+            BackgroundOption::QueuePostgres => {
+                features.add("worker");
+                features.add("db-postgres");
+            }
+            BackgroundOption::QueueSqlite => {
+                features.add("worker");
+                features.add("db-sqlite");
+            }
+            BackgroundOption::Async | BackgroundOption::Blocking => {}
+        }
 
         Self {
             package_name: package_name.to_string(),
@@ -86,6 +105,32 @@ impl Settings {
             loco_version_text: get_loco_version_text(),
             os,
         }
+    }
+
+    /// Creates a new [`Settings`] instance based on prompt selections, with a
+    /// guard against invalid combinations (e.g. embedding assets into the
+    /// binary for a clientside app, which has no `assets/` dir to embed).
+    ///
+    /// # Errors
+    /// when `embedded` is requested together with a clientside asset
+    /// configuration.
+    pub fn from_wizard_checked(
+        name: &str,
+        sel: &wizard::Selections,
+        os: OS,
+        embedded: bool,
+    ) -> crate::Result<Self> {
+        if embedded && sel.asset == AssetsOption::Clientside {
+            return Err(crate::Error::msg(
+                "embedded_assets cannot be combined with a clientside app (no assets/ dir to \
+                 embed)",
+            ));
+        }
+        let mut s = Self::from_wizard(name, sel, os);
+        if embedded {
+            s.features.names.push("embedded_assets".to_string());
+        }
+        Ok(s)
     }
 }
 impl Default for Settings {
@@ -127,7 +172,12 @@ pub struct Db {
 /// Background processing configuration.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, CustomType)]
 pub struct Background {
-    pub kind: BackgroundOption,
+    /// The `workers.mode` value (`BackgroundAsync`, `BackgroundQueue`, or
+    /// `ForegroundBlocking`).
+    pub mode: String,
+    /// The `queue.kind` value (`Redis`, `Postgres`, `Sqlite`), or empty when
+    /// no queue backend is used.
+    pub queue_kind: String,
 }
 
 /// Asset configuration settings.
@@ -158,12 +208,55 @@ impl Default for Features {
 }
 
 impl Features {
-    /// Disables default features.
+    /// Disables default features, keeping the ones every generated app uses:
+    /// the `cargo loco` CLI, `cargo loco generate`, and the `compression`
+    /// middleware with the same codecs the default feature set ships.
     #[must_use]
     pub fn disable_features() -> Self {
         Self {
             default_features: false,
-            names: vec!["cli".to_string()],
+            names: vec![
+                "cli".to_string(),
+                "generators".to_string(),
+                "compression".to_string(),
+            ],
+        }
+    }
+
+    /// `loco-rs`'s default features minus one database driver, spelled out.
+    /// An app that kept the defaults would compile the driver it does not use
+    /// (`libsqlite3-sys` for Postgres, `sqlx-postgres` for SQLite).
+    #[must_use]
+    pub fn defaults_without(driver: &str) -> Self {
+        Self {
+            default_features: false,
+            names: LOCO_DEFAULT_FEATURES
+                .iter()
+                .filter(|name| **name != driver)
+                .map(ToString::to_string)
+                .collect(),
+        }
+    }
+
+    /// Adds a feature name unless it is already listed.
+    pub fn add(&mut self, name: &str) {
+        if !self.names.iter().any(|n| n == name) {
+            self.names.push(name.to_string());
         }
     }
 }
+
+/// Must match `[features] default` in the `loco-rs` `Cargo.toml`. A test
+/// reads that file and fails when the two drift.
+pub const LOCO_DEFAULT_FEATURES: &[&str] = &[
+    "auth",
+    "cli",
+    "with-db",
+    "cache_inmem",
+    "worker",
+    "db-sqlite",
+    "db-postgres",
+    "compression",
+    "generators",
+    "mailer",
+];

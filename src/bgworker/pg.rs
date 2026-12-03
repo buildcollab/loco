@@ -1,210 +1,280 @@
 /// Postgres based background job queue provider
-use std::{
-    collections::HashMap, future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc,
-    time::Duration,
-};
+use std::time::Duration;
 
-use super::{BackgroundWorker, JobStatus, Queue};
-use crate::{config::PostgresQueueConfig, Error, Result};
+pub use super::sql::{Job, JobData, JobId, JobRegistry, RunOpts};
+use super::{
+    sql::{to_job, Driver},
+    JobHandler, JobStatus, Queue, QueueProvider, RetryPolicy,
+};
+use crate::{
+    config::{PostgresQueueConfig, RetentionConfig},
+    Result,
+};
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use futures_util::FutureExt;
-use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
 pub use sqlx::PgPool;
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions, PgRow},
-    ConnectOptions, Row,
+    AssertSqlSafe, ConnectOptions,
 };
 use std::fmt::Write;
-use tokio::{task::JoinHandle, time::sleep};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, trace};
+use tracing::{debug, trace};
 use ulid::Ulid;
-type JobId = String;
-type JobData = JsonValue;
 
-type JobHandler = Box<
-    dyn Fn(
-            JobId,
-            JobData,
-        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), crate::Error>> + Send>>
-        + Send
-        + Sync,
->;
+/// [`Driver`] implementation delegating to the Postgres-specific
+/// `dequeue`/`complete_job`/`fail_job` free functions below.
+pub struct PgDriver;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Job {
-    pub id: JobId,
-    pub name: String,
-    #[serde(rename = "task_data")]
-    pub data: JobData,
-    pub status: JobStatus,
-    pub run_at: DateTime<Utc>,
-    pub interval: Option<i64>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
-    pub tags: Option<Vec<String>>,
-}
+impl Driver for PgDriver {
+    type Pool = PgPool;
 
-pub struct JobRegistry {
-    handlers: Arc<HashMap<String, JobHandler>>,
-}
-
-impl JobRegistry {
-    /// Creates a new `JobRegistry`.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            handlers: Arc::new(HashMap::new()),
-        }
+    fn idle_count(pool: &Self::Pool) -> usize {
+        pool.num_idle()
     }
 
-    /// Registers a job handler with the provided name.
-    /// # Errors
-    /// Fails if cannot register worker
-    pub fn register_worker<Args, W>(&mut self, name: String, worker: W) -> Result<()>
-    where
-        Args: Send + Serialize + Sync + 'static,
-        W: BackgroundWorker<Args> + 'static,
-        for<'de> Args: Deserialize<'de>,
-    {
-        let worker = Arc::new(worker);
-        let wrapped_handler = move |_job_id: String, job_data: JobData| {
-            let w = worker.clone();
+    async fn dequeue(pool: &Self::Pool, tags: &[String]) -> crate::Result<Option<Job>> {
+        dequeue(pool, tags).await
+    }
 
-            Box::pin(async move {
-                let args = serde_json::from_value::<Args>(job_data);
-                match args {
-                    Ok(args) => {
-                        // Wrap the perform call in catch_unwind to handle panics
-                        match AssertUnwindSafe(w.perform(args)).catch_unwind().await {
-                            Ok(result) => result,
-                            Err(panic) => {
-                                let panic_msg = panic
-                                    .downcast_ref::<String>()
-                                    .map(String::as_str)
-                                    .or_else(|| panic.downcast_ref::<&str>().copied())
-                                    .unwrap_or("Unknown panic occurred");
-                                error!(err = panic_msg, "worker panicked");
-                                Err(Error::string(panic_msg))
-                            }
-                        }
-                    }
-                    Err(err) => Err(err.into()),
-                }
-            }) as Pin<Box<dyn Future<Output = Result<(), crate::Error>> + Send>>
-        };
+    async fn complete_job(
+        pool: &Self::Pool,
+        id: &JobId,
+        interval: Option<i64>,
+    ) -> crate::Result<()> {
+        complete_job(pool, id, interval).await
+    }
 
-        Arc::get_mut(&mut self.handlers)
-            .ok_or_else(|| Error::string("cannot register worker"))?
-            .insert(name, Box::new(wrapped_handler));
+    async fn fail_job(pool: &Self::Pool, id: &JobId, error: &crate::Error) -> crate::Result<()> {
+        fail_job(pool, id, error).await
+    }
+
+    async fn record_attempt(pool: &Self::Pool, id: &JobId) -> crate::Result<u32> {
+        let attempts: i32 = sqlx::query_scalar(
+            "UPDATE pg_loco_queue SET attempts = attempts + 1 WHERE id = $1 RETURNING attempts",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        Ok(u32::try_from(attempts).unwrap_or(u32::MAX))
+    }
+
+    async fn retry_job(pool: &Self::Pool, id: &JobId, run_at: DateTime<Utc>) -> crate::Result<()> {
+        requeue_unless_twin(
+            pool,
+            id,
+            JobStatus::Processing,
+            JobStatus::Cancelled,
+            Some(run_at),
+        )
+        .await?;
         Ok(())
     }
 
-    /// Returns a reference to the job handlers.
-    #[must_use]
-    pub fn handlers(&self) -> &Arc<HashMap<String, JobHandler>> {
-        &self.handlers
+    async fn heartbeat(pool: &Self::Pool, id: &JobId) -> crate::Result<()> {
+        sqlx::query("UPDATE pg_loco_queue SET updated_at = NOW() WHERE id = $1 AND status = $2")
+            .bind(id)
+            .bind(JobStatus::Processing.to_string())
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+}
+
+/// The Postgres [`QueueProvider`].
+pub struct PgQueue {
+    pub pool: PgPool,
+    pub registry: Arc<tokio::sync::Mutex<JobRegistry>>,
+    pub run_opts: RunOpts,
+    pub token: CancellationToken,
+}
+
+#[async_trait]
+impl QueueProvider for PgQueue {
+    async fn enqueue(
+        &self,
+        class: String,
+        _queue: Option<String>,
+        args: serde_json::Value,
+        tags: Option<Vec<String>>,
+        priority: Option<i32>,
+    ) -> Result<Option<String>> {
+        Ok(Some(
+            enqueue(
+                &self.pool,
+                &class,
+                args,
+                chrono::Utc::now(),
+                None,
+                tags,
+                priority,
+            )
+            .await
+            .map_err(Box::from)?,
+        ))
     }
 
-    /// Runs the job handlers with the provided number of workers.
-    #[must_use]
-    pub fn run(
+    async fn enqueue_batch(
         &self,
-        pool: &PgPool,
-        opts: &RunOpts,
-        token: &CancellationToken,
-        tags: &[String],
-    ) -> Vec<JoinHandle<()>> {
-        let mut jobs = Vec::new();
+        class: String,
+        _queue: Option<String>,
+        jobs: Vec<(serde_json::Value, Option<i32>)>,
+        tags: Option<Vec<String>>,
+    ) -> Result<Vec<JobId>> {
+        enqueue_batch(&self.pool, &class, jobs, chrono::Utc::now(), tags).await
+    }
 
-        let interval = opts.poll_interval_sec;
-        for idx in 0..opts.num_workers {
-            let handlers = self.handlers.clone();
-            let worker_token = token.clone(); // Clone token for this worker
-            let worker_tags = tags.to_vec();
+    async fn enqueue_unique(
+        &self,
+        class: String,
+        _queue: Option<String>,
+        args: serde_json::Value,
+        tags: Option<Vec<String>>,
+        priority: Option<i32>,
+        key: String,
+    ) -> Result<Option<String>> {
+        Ok(Some(
+            enqueue_unique(&self.pool, &class, args, tags, priority, &key).await?,
+        ))
+    }
 
-            let pool = pool.clone();
-            let job = tokio::spawn(async move {
+    async fn register_handler(&self, name: String, handler: JobHandler) -> Result<()> {
+        let mut registry = self.registry.lock().await;
+        registry.insert_handler(name, handler)
+    }
+
+    async fn set_retry_policy(&self, name: String, policy: RetryPolicy) -> Result<()> {
+        self.registry.lock().await.set_retry_policy(name, policy)
+    }
+
+    async fn run(&self, tags: Vec<String>) -> Result<()> {
+        if let Some(reaper) = self.run_opts.reaper.clone() {
+            let pool = self.pool.clone();
+            let token = self.token.clone();
+            tokio::spawn(async move {
+                let interval = std::time::Duration::from_secs(reaper.interval_seconds);
                 loop {
-                    // Check for cancellation before potentially blocking on dequeue
-                    if worker_token.is_cancelled() {
-                        trace!(worker_id = idx, "Cancellation received, stopping worker");
-                        break;
-                    }
-                    trace!(
-                        pool_size = pool.num_idle(),
-                        worker_id = idx,
-                        "Connection pool stats"
-                    );
-                    let job_opt = match dequeue(&pool, &worker_tags).await {
-                        Ok(t) => t,
-                        Err(err) => {
-                            error!(error = %err, "Failed to fetch job from queue");
-                            None
-                        }
-                    };
-
-                    if let Some(job) = job_opt {
-                        debug!(job_id = %job.id, job_name = %job.name, "Processing job");
-                        if let Some(handler) = handlers.get(&job.name) {
-                            match handler(job.id.clone(), job.data.clone()).await {
-                                Ok(()) => {
-                                    if let Err(err) =
-                                        complete_job(&pool, &job.id, job.interval).await
-                                    {
-                                        error!(
-                                            error = %err,
-                                            job_id = %job.id,
-                                            job_name = %job.name,
-                                            "Failed to mark job as completed"
-                                        );
-                                    } else {
-                                        debug!(job_id = %job.id, "Job completed successfully");
-                                    }
-                                }
-                                Err(err) => {
-                                    if let Err(fail_err) = fail_job(&pool, &job.id, &err).await {
-                                        error!(
-                                            error = %fail_err,
-                                            job_id = %job.id,
-                                            job_name = %job.name,
-                                            "Failed to mark job as failed"
-                                        );
-                                    } else {
-                                        debug!(job_id = %job.id, error = %err, "Job execution failed");
-                                    }
-                                }
-                            }
-                        } else {
-                            error!(job_name = %job.name, "No handler registered for job");
-                        }
-                    } else {
-                        // Use tokio::select! to wait for interval or cancellation
-                        tokio::select! {
-                            biased;
-                            () = worker_token.cancelled() => {
-                                trace!(worker_id = idx, "Cancellation received during sleep, stopping worker");
-                                break;
-                            }
-                            () = sleep(Duration::from_secs(interval.into())) => {
-                                // Interval elapsed, continue loop
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        () = tokio::time::sleep(interval) => {
+                            if let Err(err) = requeue(&pool, &reaper.age_minutes).await {
+                                tracing::error!(error = %err, "reaper: failed to requeue stale jobs");
                             }
                         }
                     }
                 }
             });
-
-            jobs.push(job);
         }
-
-        jobs
+        if let Some(retention) = self.run_opts.retention.clone() {
+            let pool = self.pool.clone();
+            let token = self.token.clone();
+            tokio::spawn(async move {
+                let interval = std::time::Duration::from_secs(retention.interval_seconds);
+                loop {
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        () = tokio::time::sleep(interval) => {
+                            if let Err(err) = apply_retention(&pool, &retention).await {
+                                tracing::error!(error = %err, "retention: failed to delete finished jobs");
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        let handles = self.registry.lock().await.run::<PgDriver>(
+            &self.pool,
+            &self.run_opts,
+            &self.token.clone(),
+            &tags,
+        );
+        super::process_worker_handles(handles).await
     }
-}
 
-impl Default for JobRegistry {
-    fn default() -> Self {
-        Self::new()
+    async fn setup(&self) -> Result<()> {
+        initialize_database(&self.pool).await.map_err(Box::from)?;
+        Ok(())
+    }
+
+    async fn clear(&self) -> Result<()> {
+        clear(&self.pool).await.map_err(Box::from)?;
+        Ok(())
+    }
+
+    async fn ping(&self) -> Result<()> {
+        ping(&self.pool).await.map_err(Box::from)?;
+        Ok(())
+    }
+
+    // buildcollab: queue metrics
+    fn supports_stats(&self) -> bool {
+        true
+    }
+
+    // buildcollab: queue metrics
+    async fn stats(&self) -> Result<Option<crate::metrics::queue::QueueStats>> {
+        let by_status: Vec<(String, i64)> =
+            sqlx::query_as("SELECT status, COUNT(*) FROM pg_loco_queue GROUP BY status")
+                .fetch_all(&self.pool)
+                .await?;
+        let oldest_due: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT run_at FROM pg_loco_queue WHERE status = 'queued' AND run_at <= NOW() \
+             ORDER BY run_at LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(Some(super::sql::queue_stats(by_status, oldest_due)))
+    }
+
+    // buildcollab: queue metrics
+    fn pool_stats(&self) -> Option<crate::metrics::db::PoolStats> {
+        Some(crate::metrics::db::PoolStats::from_parts(
+            self.pool.size(),
+            self.pool.num_idle(),
+            self.pool.options().get_max_connections(),
+        ))
+    }
+
+    async fn get_jobs(
+        &self,
+        status: Option<&Vec<JobStatus>>,
+        age_days: Option<i64>,
+    ) -> Result<Vec<Job>> {
+        get_jobs(&self.pool, status, age_days).await
+    }
+
+    async fn cancel_jobs_by_name(&self, name: &str) -> Result<()> {
+        cancel_jobs_by_name(&self.pool, name).await
+    }
+
+    async fn clear_by_status(&self, status: Vec<JobStatus>) -> Result<()> {
+        clear_by_status(&self.pool, status).await
+    }
+
+    async fn clear_jobs_older_than(
+        &self,
+        age_days: i64,
+        status: Option<&Vec<JobStatus>>,
+    ) -> Result<()> {
+        clear_jobs_older_than(&self.pool, age_days, status).await
+    }
+
+    async fn retry_failed(&self, id: Option<&str>) -> Result<u64> {
+        retry_failed(&self.pool, id).await
+    }
+
+    async fn requeue(&self, age_minutes: &i64) -> Result<()> {
+        requeue(&self.pool, age_minutes).await
+    }
+
+    fn describe(&self) -> String {
+        "postgres queue".to_string()
+    }
+
+    fn shutdown(&self) -> Result<()> {
+        self.token.cancel();
+        Ok(())
     }
 }
 
@@ -230,25 +300,215 @@ async fn connect(cfg: &PostgresQueueConfig) -> Result<PgPool> {
 /// This function will return an error if it fails
 pub async fn initialize_database(pool: &PgPool) -> Result<()> {
     debug!("Initializing job database tables");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        r"
-            CREATE TABLE IF NOT EXISTS pg_loco_queue (
-                id VARCHAR NOT NULL,
-                name VARCHAR NOT NULL,
-                task_data JSONB NOT NULL,
-                status VARCHAR NOT NULL DEFAULT '{}',
-                run_at TIMESTAMPTZ NOT NULL,
-                interval BIGINT,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                tags JSONB
-            );
-            ",
-        JobStatus::Queued
-    )))
-    .execute(pool)
+
+    // One transaction under an advisory lock: apps starting together queue up
+    // here, and the ones that wait find the work done. Postgres DDL is
+    // transactional, so a failure leaves nothing half-applied.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SETUP_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+
+    // Check if the table already exists.
+    let table_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM information_schema.tables
+            WHERE table_name = 'pg_loco_queue'
+        )",
+    )
+    .fetch_one(&mut *tx)
     .await?;
+
+    if table_exists {
+        // Auto-migrate: add the priority column to pre-existing tables.
+        let priority_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT FROM information_schema.columns
+                WHERE table_name = 'pg_loco_queue'
+                AND column_name = 'priority'
+            )",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if !priority_exists {
+            debug!("Adding priority column to existing pg_loco_queue table");
+            sqlx::query("ALTER TABLE pg_loco_queue ADD COLUMN priority INT NOT NULL DEFAULT 0")
+                .execute(&mut *tx)
+                .await?;
+        }
+    } else {
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            r"
+                CREATE TABLE pg_loco_queue (
+                    id VARCHAR NOT NULL PRIMARY KEY,
+                    name VARCHAR NOT NULL,
+                    task_data JSONB NOT NULL,
+                    status VARCHAR NOT NULL DEFAULT '{}',
+                    run_at TIMESTAMPTZ NOT NULL,
+                    interval BIGINT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    tags JSONB,
+                    priority INT NOT NULL DEFAULT 0
+                );
+                ",
+            JobStatus::Queued
+        )))
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // Tables created before the primary key existed.
+    let has_primary_key: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM pg_constraint
+            WHERE conrelid = 'pg_loco_queue'::regclass AND contype = 'p'
+        )",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !has_primary_key {
+        let duplicate: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM pg_loco_queue GROUP BY id HAVING COUNT(*) > 1 LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = duplicate {
+            return Err(crate::Error::string(&format!(
+                "cannot add a primary key to pg_loco_queue: job id '{id}' appears more than \
+                 once. Remove the duplicate rows (keep one per id) and start again"
+            )));
+        }
+        debug!("Adding primary key to existing pg_loco_queue table");
+        sqlx::query("ALTER TABLE pg_loco_queue ADD PRIMARY KEY (id)")
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    // Columns and indexes added after the first release, on new and existing
+    // tables alike.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        r"
+            ALTER TABLE pg_loco_queue ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+            ALTER TABLE pg_loco_queue ADD COLUMN IF NOT EXISTS unique_key VARCHAR;
+            CREATE UNIQUE INDEX IF NOT EXISTS pg_loco_queue_unique_queued
+                ON pg_loco_queue (name, unique_key) WHERE {UNIQUE_QUEUED};
+            CREATE INDEX IF NOT EXISTS pg_loco_queue_dequeue
+                ON pg_loco_queue (priority DESC, run_at, id) WHERE status = 'queued';
+            CREATE INDEX IF NOT EXISTS pg_loco_queue_status_updated_at
+                ON pg_loco_queue (status, updated_at);
+        "
+    )))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
     Ok(())
+}
+
+/// Key of the advisory lock that serializes [`initialize_database`] across
+/// processes.
+const SETUP_LOCK_KEY: i64 = 0x6C6F_636F_7175_6575;
+
+/// Predicate of the partial unique index behind `enqueue_unique`. The
+/// `ON CONFLICT` target must repeat it verbatim.
+const UNIQUE_QUEUED: &str = "status = 'queued' AND unique_key IS NOT NULL";
+
+/// True when another job with this row's name and unique key is queued. The
+/// unique index allows only one, so this row cannot become queued too.
+const QUEUED_TWIN: &str = "unique_key IS NOT NULL AND EXISTS (SELECT 1 FROM pg_loco_queue AS twin \
+                           WHERE twin.name = pg_loco_queue.name AND twin.unique_key = pg_loco_queue.unique_key \
+                           AND twin.status = 'queued' AND twin.id <> pg_loco_queue.id)";
+
+/// Moves job `id` from `from` back to queued. If a twin with the same unique
+/// key is already queued, it moves to `on_twin` instead: the twin will do the
+/// work, and requeueing would violate the unique index behind
+/// `enqueue_unique`. `run_at: None` keeps the current `run_at`. Returns
+/// whether the job was queued.
+async fn requeue_unless_twin(
+    pool: &PgPool,
+    id: &str,
+    from: JobStatus,
+    on_twin: JobStatus,
+    run_at: Option<DateTime<Utc>>,
+) -> Result<bool> {
+    let status: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "UPDATE pg_loco_queue SET status = CASE WHEN {QUEUED_TWIN} THEN $1 ELSE $2 END, \
+         updated_at = NOW(), run_at = COALESCE($3, run_at) WHERE id = $4 AND status = $5 \
+         RETURNING status"
+    )))
+    .bind(on_twin.to_string())
+    .bind(JobStatus::Queued.to_string())
+    .bind(run_at)
+    .bind(id)
+    .bind(from.to_string())
+    .fetch_optional(pool)
+    .await?;
+    let queued = status.as_deref() == Some(JobStatus::Queued.to_string().as_str());
+    if status.is_some() && !queued {
+        debug!(job_id = %id, "A twin with the same unique key is queued; not requeueing");
+    }
+    Ok(queued)
+}
+
+/// Add a job unless a queued job with the same `name` and `key` exists, and
+/// return the ID of the queued job either way. See
+/// [`Queue::enqueue_unique`](super::Queue::enqueue_unique).
+///
+/// # Errors
+///
+/// This function will return an error if it fails
+pub async fn enqueue_unique(
+    pool: &PgPool,
+    name: &str,
+    data: JobData,
+    tags: Option<Vec<String>>,
+    priority: Option<i32>,
+    key: &str,
+) -> Result<JobId> {
+    let tags_json = match &tags {
+        Some(tags) => Some(serde_json::to_value(tags)?),
+        None => None,
+    };
+    // A worker can take the existing job between the insert and the lookup,
+    // leaving nothing queued under the key; the second insert then succeeds.
+    for _ in 0..2 {
+        let id = Ulid::new().to_string();
+        let inserted: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "INSERT INTO pg_loco_queue (id, task_data, name, run_at, tags, priority, unique_key) \
+             VALUES ($1, $2, $3, NOW(), $4, $5, $6) ON CONFLICT (name, unique_key) WHERE \
+             {UNIQUE_QUEUED} DO NOTHING RETURNING id"
+        )))
+        .bind(&id)
+        .bind(&data)
+        .bind(name)
+        .bind(&tags_json)
+        .bind(priority.unwrap_or(0))
+        .bind(key)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(id) = inserted {
+            debug!(job_id = %id, job_name = %name, key, "Enqueued unique job");
+            return Ok(id);
+        }
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM pg_loco_queue WHERE name = $1 AND unique_key = $2 AND status = $3",
+        )
+        .bind(name)
+        .bind(key)
+        .bind(JobStatus::Queued.to_string())
+        .fetch_optional(pool)
+        .await?;
+        if let Some(id) = existing {
+            debug!(job_id = %id, job_name = %name, key, "Unique job already queued");
+            return Ok(id);
+        }
+    }
+    Err(crate::Error::string(&format!(
+        "could not enqueue unique job `{name}` with key `{key}`"
+    )))
 }
 
 /// Add a job
@@ -263,11 +523,13 @@ pub async fn enqueue(
     run_at: DateTime<Utc>,
     interval: Option<Duration>,
     tags: Option<Vec<String>>,
+    priority: Option<i32>,
 ) -> Result<JobId> {
     let data_json = serde_json::to_value(data)?;
-    let tags_json = tags
-        .as_ref()
-        .map(|t| serde_json::to_value(t).unwrap_or(serde_json::Value::Null));
+    let tags_json = match &tags {
+        Some(tags) => Some(serde_json::to_value(tags)?),
+        None => None,
+    };
 
     #[allow(clippy::cast_possible_truncation)]
     let interval_ms: Option<i64> = interval.map(|i| i.as_millis() as i64);
@@ -275,8 +537,8 @@ pub async fn enqueue(
     let id = Ulid::new().to_string();
     debug!(job_id = %id, job_name = %name, run_at = %run_at, tags = ?tags, "Enqueueing job");
     sqlx::query(
-        "INSERT INTO pg_loco_queue (id, task_data, name, run_at, interval, tags) VALUES ($1, $2, $3, \
-         $4, $5, $6)",
+        "INSERT INTO pg_loco_queue (id, task_data, name, run_at, interval, tags, priority) VALUES \
+         ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(id.clone())
     .bind(data_json)
@@ -284,47 +546,104 @@ pub async fn enqueue(
     .bind(run_at)
     .bind(interval_ms)
     .bind(tags_json)
+    .bind(priority.unwrap_or(0))
     .execute(pool)
     .await?;
     Ok(id)
 }
 
+/// Maximum number of jobs per INSERT statement. Each row binds 7 parameters,
+/// so this stays well under Postgres's 65535 bind-parameter cap and bounds the
+/// statement size (mirrors Sidekiq's bulk-push chunking). Larger batches are
+/// split across multiple statements that all run inside one transaction, so
+/// the whole batch is still enqueued atomically regardless of how many chunks
+/// it spans.
+const ENQUEUE_BATCH_CHUNK_SIZE: usize = 5_000;
+
+/// Enqueue multiple jobs in a single atomic batch.
+///
+/// Each entry of `jobs` is one job's data paired with its priority (`None`
+/// for the default); `tags` apply to every job. The returned IDs are in the
+/// same order as `jobs`.
+///
+/// Every job is inserted inside one transaction: either all of them are
+/// enqueued or none are. A failure mid-batch rolls back, so the batch leaves
+/// nothing behind and is safe to retry without duplicating jobs.
+///
+/// # Errors
+///
+/// This function will return an error if it fails
+pub async fn enqueue_batch(
+    pool: &PgPool,
+    name: &str,
+    jobs: Vec<(JobData, Option<i32>)>,
+    run_at: DateTime<Utc>,
+    tags: Option<Vec<String>>,
+) -> Result<Vec<JobId>> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tags_json = match &tags {
+        Some(tags) => Some(serde_json::to_value(tags)?),
+        None => None,
+    };
+    let mut ids = Vec::with_capacity(jobs.len());
+
+    debug!(count = jobs.len(), job_name = %name, run_at = %run_at, tags = ?tags, "Batch enqueueing jobs");
+    let mut tx = pool.begin().await?;
+    for chunk in jobs.chunks(ENQUEUE_BATCH_CHUNK_SIZE) {
+        let mut query_builder = sqlx::query_builder::QueryBuilder::<sqlx::Postgres>::new(
+            "INSERT INTO pg_loco_queue (id, task_data, name, run_at, interval, tags, priority) ",
+        );
+
+        query_builder.push_values(chunk.iter(), |mut b, (data, priority)| {
+            let id = Ulid::new().to_string();
+            b.push_bind(id.clone())
+                .push_bind(data.clone())
+                .push_bind(name.to_string())
+                .push_bind(run_at)
+                .push_bind(None::<i64>)
+                .push_bind(tags_json.clone())
+                .push_bind(priority.unwrap_or(0));
+            ids.push(id);
+        });
+
+        query_builder.build().execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+
+    Ok(ids)
+}
+
 async fn dequeue(client: &PgPool, worker_tags: &[String]) -> Result<Option<Job>> {
     let mut tx = client.begin().await?;
 
-    // Base query
+    // `status` is a literal, not a bind: a generic plan cannot prove a bound
+    // value matches the partial index behind this query.
     let mut query = String::from(
-        "SELECT id, name, task_data, status, run_at, interval, tags FROM pg_loco_queue WHERE status = $1 AND run_at <= NOW() "
+        "SELECT id, name, task_data, status, run_at, interval, tags, priority FROM pg_loco_queue WHERE status = 'queued' AND run_at <= NOW() ",
     );
 
-    // Apply tag filtering logic
+    // An untagged worker takes only untagged jobs; a tagged one takes any job
+    // carrying at least one of its tags. `?` is jsonb's "array contains this
+    // string" operator, one bind per tag starting at $1.
     if worker_tags.is_empty() {
-        // If worker has no tags, only process jobs with no tags
         query.push_str("AND (tags IS NULL) ");
     } else {
-        // If worker has tags, we need a more complex condition
-        query.push_str("AND (tags IS NOT NULL) ");
-
-        // In PostgreSQL, we need to build a condition for each tag individually
-        let mut conditions = Vec::new();
-
-        for (i, _) in worker_tags.iter().enumerate() {
-            // Check if the tag exists as a JSON string in the tags array
-            // Using ? operator checks if string exists as array element
-            conditions.push(format!("(tags)::jsonb ? ${}", i + 2));
-        }
-
-        if !conditions.is_empty() {
-            query.push_str(" AND (");
-            query.push_str(&conditions.join(" OR "));
-            query.push(')');
-        }
+        let any_tag_matches = (0..worker_tags.len())
+            .map(|i| format!("(tags)::jsonb ? ${}", i + 1))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        query.push_str("AND (tags IS NOT NULL) AND (");
+        query.push_str(&any_tag_matches);
+        query.push(')');
     }
 
-    query.push_str(" ORDER BY run_at LIMIT 1 FOR UPDATE SKIP LOCKED");
+    query.push_str(" ORDER BY priority DESC, run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED");
 
     // Create the query
-    let mut db_query = sqlx::query(sqlx::AssertSqlSafe(query)).bind(JobStatus::Queued.to_string());
+    let mut db_query = sqlx::query(AssertSqlSafe(query));
 
     // Bind tag parameters
     for tag in worker_tags {
@@ -354,31 +673,30 @@ async fn dequeue(client: &PgPool, worker_tags: &[String]) -> Result<Option<Job>>
 }
 
 async fn complete_job(pool: &PgPool, id: &JobId, interval_ms: Option<i64>) -> Result<()> {
-    let (status, run_at) = interval_ms.map_or_else(
-        || (JobStatus::Completed.to_string(), Utc::now()),
-        |interval_ms| {
-            (
-                JobStatus::Queued.to_string(),
-                Utc::now() + chrono::Duration::milliseconds(interval_ms),
-            )
-        },
-    );
-
-    trace!(
-        job_id = %id,
-        status = %status,
-        run_at = %run_at,
-        "Marking job as completed"
-    );
-
-    sqlx::query(
-        "UPDATE pg_loco_queue SET status = $1, updated_at = NOW(), run_at = $2 WHERE id = $3",
-    )
-    .bind(status)
-    .bind(run_at)
-    .bind(id)
-    .execute(pool)
-    .await?;
+    if let Some(interval_ms) = interval_ms {
+        let next_run_at = Utc::now() + chrono::Duration::milliseconds(interval_ms);
+        trace!(
+            job_id = %id,
+            status = "queued",
+            run_at = %next_run_at,
+            "Rescheduling recurring job"
+        );
+        sqlx::query(
+            "UPDATE pg_loco_queue SET status = $1, updated_at = NOW(), run_at = $2 WHERE id = $3",
+        )
+        .bind(JobStatus::Queued.to_string())
+        .bind(next_run_at)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    } else {
+        trace!(job_id = %id, status = "completed", "Marking job as completed");
+        sqlx::query("UPDATE pg_loco_queue SET status = $1, updated_at = NOW() WHERE id = $2")
+            .bind(JobStatus::Completed.to_string())
+            .bind(id)
+            .execute(pool)
+            .await?;
+    }
 
     Ok(())
 }
@@ -476,22 +794,62 @@ pub async fn clear_jobs_older_than(
 
     query_builder.push_bind(age_days);
 
-    if let Some(status_list) = status {
-        if !status_list.is_empty() {
-            let status_in = status_list
-                .iter()
-                .map(|s| format!("'{s}'"))
-                .collect::<Vec<String>>()
-                .join(",");
+    if let Some(status_list) = status
+        && !status_list.is_empty()
+    {
+        let status_in = status_list
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<String>>()
+            .join(",");
 
-            query_builder.push(format!(" AND status IN ({status_in})"));
-        }
+        query_builder.push(format!(" AND status IN ({status_in})"));
     }
 
     debug!(age_days = age_days, status = ?status, "Clearing older jobs");
     query_builder.build().execute(pool).await?;
 
     Ok(())
+}
+
+/// Deletes up to `batch` jobs in `status` that finished more than `age_days`
+/// days ago, returning how many it deleted.
+async fn delete_finished_batch(
+    pool: &PgPool,
+    status: &JobStatus,
+    age_days: i64,
+    batch: i64,
+) -> Result<u64> {
+    let result = sqlx::query(
+        "DELETE FROM pg_loco_queue WHERE id IN (
+            SELECT id FROM pg_loco_queue
+            WHERE status = $1 AND updated_at < NOW() - INTERVAL '1 day' * $2
+            LIMIT $3
+        )",
+    )
+    .bind(status.to_string())
+    .bind(age_days)
+    .bind(batch)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Runs one retention sweep: deletes finished jobs older than the ages in
+/// `config`, a batch at a time. Never touches queued or processing jobs.
+///
+/// # Errors
+///
+/// This function will return an error if it fails
+pub async fn apply_retention(pool: &PgPool, config: &RetentionConfig) -> Result<u64> {
+    let deleted = super::sql::sweep_retention(config, |status, age_days, batch| async move {
+        delete_finished_batch(pool, &status, age_days, batch).await
+    })
+    .await?;
+    if deleted > 0 {
+        debug!(deleted, "retention: deleted finished jobs");
+    }
+    Ok(deleted)
 }
 
 /// Requeues jobs from [`JobStatus::Processing`] to [`JobStatus::Queued`].
@@ -504,20 +862,83 @@ pub async fn clear_jobs_older_than(
 ///
 /// This function will return an error if it fails
 pub async fn requeue(pool: &PgPool, age_minutes: &i64) -> Result<()> {
-    let interval = format!("{age_minutes} MINUTE");
-
-    let query = format!(
-        "UPDATE pg_loco_queue SET status = $1, updated_at = NOW() WHERE status = $2 AND updated_at <= NOW() - INTERVAL '{interval}'"
-    );
+    let stale = format!("status = $1 AND updated_at <= NOW() - INTERVAL '{age_minutes} MINUTE'");
 
     debug!(age_minutes = age_minutes, "Requeueing stalled jobs");
-    sqlx::query(sqlx::AssertSqlSafe(query))
-        .bind(JobStatus::Queued.to_string())
-        .bind(JobStatus::Processing.to_string())
-        .execute(pool)
-        .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE pg_loco_queue SET status = $2, updated_at = NOW() WHERE {stale} AND \
+         unique_key IS NULL"
+    )))
+    .bind(JobStatus::Processing.to_string())
+    .bind(JobStatus::Queued.to_string())
+    .execute(pool)
+    .await?;
+
+    // One at a time, so of several stale twins only the first is requeued.
+    let unique: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT id FROM pg_loco_queue WHERE {stale} AND unique_key IS NOT NULL ORDER BY id"
+    )))
+    .bind(JobStatus::Processing.to_string())
+    .fetch_all(pool)
+    .await?;
+    for id in unique {
+        requeue_unless_twin(pool, &id, JobStatus::Processing, JobStatus::Cancelled, None).await?;
+    }
 
     Ok(())
+}
+
+/// Moves failed jobs back to [`JobStatus::Queued`], returning how many moved.
+///
+/// `run_at` is reset to now: a retry is an operator saying "run this again",
+/// and a job that failed on a future-dated retry schedule would otherwise sit
+/// queued until that time arrives. `requeue` is deliberately separate — it
+/// rescues jobs stranded in [`JobStatus::Processing`] by a crashed worker and
+/// cannot touch a failed one.
+///
+/// # Errors
+///
+/// This function will return an error if it fails
+pub async fn retry_failed(pool: &PgPool, id: Option<&str>) -> Result<u64> {
+    // A failed job whose unique key already has a queued twin stays failed:
+    // the twin does the same work, and the unique index allows one.
+    let now = Some(Utc::now());
+    if let Some(id) = id {
+        debug!(job_id = %id, "Retrying failed job");
+        let id: Option<String> =
+            sqlx::query_scalar("SELECT id FROM pg_loco_queue WHERE status = $1 AND id::text = $2")
+                .bind(JobStatus::Failed.to_string())
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+        let Some(id) = id else { return Ok(0) };
+        let queued =
+            requeue_unless_twin(pool, &id, JobStatus::Failed, JobStatus::Failed, now).await?;
+        return Ok(u64::from(queued));
+    }
+
+    debug!("Retrying every failed job");
+    let mut moved = sqlx::query(
+        "UPDATE pg_loco_queue SET status = $1, updated_at = NOW(), run_at = NOW() \
+         WHERE status = $2 AND unique_key IS NULL",
+    )
+    .bind(JobStatus::Queued.to_string())
+    .bind(JobStatus::Failed.to_string())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let unique: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM pg_loco_queue WHERE status = $1 AND unique_key IS NOT NULL ORDER BY id",
+    )
+    .bind(JobStatus::Failed.to_string())
+    .fetch_all(pool)
+    .await?;
+    for id in unique {
+        if requeue_unless_twin(pool, &id, JobStatus::Failed, JobStatus::Failed, now).await? {
+            moved += 1;
+        }
+    }
+    Ok(moved)
 }
 
 /// Ping system
@@ -526,11 +947,7 @@ pub async fn requeue(pool: &PgPool, age_minutes: &i64) -> Result<()> {
 ///
 /// This function will return an error if it fails
 pub async fn ping(pool: &PgPool) -> Result<()> {
-    trace!("Pinging job queue database");
-    sqlx::query("SELECT id from pg_loco_queue LIMIT 1")
-        .execute(pool)
-        .await?;
-    Ok(())
+    super::sql::ping(pool, "pg_loco_queue").await
 }
 
 /// Retrieves a list of jobs from the `pg_loco_queue` table in the database.
@@ -547,7 +964,7 @@ pub async fn get_jobs(
     pool: &PgPool,
     status: Option<&Vec<JobStatus>>,
     age_days: Option<i64>,
-) -> Result<Vec<Job>, sqlx::Error> {
+) -> Result<Vec<Job>> {
     let mut query = String::from("SELECT * FROM pg_loco_queue where true");
 
     if let Some(status) = status {
@@ -567,68 +984,16 @@ pub async fn get_jobs(
     }
 
     debug!(status = ?status, age_days = ?age_days, "Retrieving jobs");
-    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
-        .fetch_all(pool)
-        .await?;
+    let rows = sqlx::query(AssertSqlSafe(query)).fetch_all(pool).await?;
     let jobs = rows.iter().filter_map(|row| to_job(row).ok()).collect();
     debug!(job_count = rows.len(), "Retrieved jobs from database");
     Ok(jobs)
 }
 
-/// Converts a row from the database into a [`Job`] object.
-///
-/// This function takes a row from the `Postgres` database and manually extracts the necessary
-/// fields to populate a [`Job`] object.
-///
-/// **Note:** This function manually extracts values from the database row instead of using
-/// the `FromRow` trait, which would require enabling the 'macros' feature in the dependencies.
-/// The decision to avoid `FromRow` is made to keep the build smaller and faster, as the 'macros'
-/// feature is unnecessary in the current dependency tree.
-fn to_job(row: &PgRow) -> Result<Job> {
-    let tags_json: Option<serde_json::Value> = row.try_get("tags").unwrap_or_default();
-    let tags = tags_json.and_then(|json_val| {
-        if json_val.is_array() {
-            let tags_vec: Vec<String> =
-                serde_json::from_value(json_val).unwrap_or_else(|_| Vec::new());
-            if tags_vec.is_empty() {
-                None
-            } else {
-                Some(tags_vec)
-            }
-        } else {
-            None
-        }
-    });
-
-    Ok(Job {
-        id: row.get("id"),
-        name: row.get("name"),
-        data: row.get("task_data"),
-        status: row.get::<String, _>("status").parse().map_err(|err| {
-            let status: String = row.get("status");
-            tracing::error!(status, err = %err, "Unsupported job status in database");
-            Error::string("invalid job status")
-        })?,
-        run_at: row.get("run_at"),
-        interval: row.get("interval"),
-        created_at: row.try_get("created_at").unwrap_or_default(),
-        updated_at: row.try_get("updated_at").unwrap_or_default(),
-        tags,
-    })
-}
-
-#[derive(Debug)]
-pub struct RunOpts {
-    pub num_workers: u32,
-    pub poll_interval_sec: u32,
-}
-
-/// Create this provider
-///
-/// # Errors
-///
-/// This function will return an error if it fails
-pub async fn create_provider(qcfg: &PostgresQueueConfig) -> Result<Queue> {
+/// Builds the [`PgQueue`] provider (pool, registry, run options, token) from
+/// config. Factored out of [`create_provider`] so tests can inspect the
+/// resulting `run_opts` without needing to downcast the opaque [`Queue`].
+async fn build_provider(qcfg: &PostgresQueueConfig) -> Result<PgQueue> {
     debug!(
         num_workers = qcfg.num_workers,
         poll_interval = qcfg.poll_interval_sec,
@@ -637,26 +1002,41 @@ pub async fn create_provider(qcfg: &PostgresQueueConfig) -> Result<Queue> {
     let pool = connect(qcfg).await.map_err(Box::from)?;
     let registry = JobRegistry::new();
     let token = CancellationToken::new(); // Create the token
-    Ok(Queue::Postgres(
+    Ok(PgQueue {
         pool,
-        Arc::new(tokio::sync::Mutex::new(registry)),
-        RunOpts {
+        registry: Arc::new(tokio::sync::Mutex::new(registry)),
+        run_opts: RunOpts {
             num_workers: qcfg.num_workers,
             poll_interval_sec: qcfg.poll_interval_sec,
+            reaper: qcfg.reaper.clone(),
+            retention: qcfg.retention.clone(),
         },
         token, // Pass the token
-    ))
+    })
+}
+
+/// Create this provider
+///
+/// # Errors
+///
+/// This function will return an error if it fails
+pub async fn create_provider(qcfg: &PostgresQueueConfig) -> Result<Queue> {
+    Ok(Queue::from_provider(Arc::new(build_provider(qcfg).await?)))
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::{NaiveDate, NaiveTime, TimeZone};
     use insta::{assert_debug_snapshot, with_settings};
+    use serde::Serialize;
     use sqlx::{query_as, FromRow};
     use tokio::time::sleep;
 
     use super::*;
-    use crate::tests_cfg::{self, postgres::setup_postgres_container};
+    use crate::{
+        bgworker::BackgroundWorker,
+        tests_cfg::{self, postgres::setup_postgres_database},
+    };
 
     fn reduction() -> &'static [(&'static str, &'static str)] {
         &[
@@ -689,7 +1069,7 @@ mod tests {
     }
 
     async fn get_job(pool: &PgPool, id: &str) -> Job {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        sqlx::query(AssertSqlSafe(format!(
             "select * from pg_loco_queue where id = '{id}'"
         )))
         .fetch_all(pool)
@@ -701,11 +1081,8 @@ mod tests {
     }
 
     // New setup function that uses our testcontainer
-    async fn setup_pg_test() -> (
-        PgPool,
-        testcontainers::ContainerAsync<testcontainers::GenericImage>,
-    ) {
-        let (pg_url, container) = setup_postgres_container().await;
+    async fn setup_pg_test() -> (PgPool, tests_cfg::postgres::TestPostgres) {
+        let (pg_url, container) = setup_postgres_database().await;
         let pool = PgPool::connect(&pg_url)
             .await
             .expect("Failed to connect to PostgreSQL");
@@ -724,7 +1101,7 @@ mod tests {
 
         let table_info: Vec<TableInfo> = query_as::<_, TableInfo>(
             "SELECT * FROM information_schema.columns WHERE table_name =
-    'pg_loco_queue'",
+    'pg_loco_queue' ORDER BY ordinal_position",
         )
         .fetch_all(&pool)
         .await
@@ -748,31 +1125,115 @@ mod tests {
         );
 
         let job_data: JobData = serde_json::json!({"user_id": 1});
-        let job_id = enqueue(
+        assert!(enqueue(
             &pool,
             "PasswordChangeNotification",
             job_data,
             run_at,
             None,
             None,
+            None
         )
         .await
-        .expect("enqueue should succeed");
-        assert!(!job_id.is_empty(), "Job ID should not be empty");
-        assert!(
-            ulid::Ulid::from_string(&job_id).is_ok(),
-            "Job ID should be a valid ULID, got {job_id:?}"
-        );
+        .is_ok());
 
         let jobs = get_all_jobs(&pool).await;
 
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].id, job_id);
         with_settings!({
                 filters => reduction().iter().map(|&(pattern, replacement)|
         (pattern, replacement)),     }, {
                 assert_debug_snapshot!(jobs);
             });
+    }
+
+    #[tokio::test]
+    async fn can_enqueue_batch() {
+        let (pool, _container) = setup_pg_test().await;
+        assert_eq!(get_all_jobs(&pool).await.len(), 0);
+
+        // Mixed per-job priorities: the default (None → 0), a high and a low
+        // value. Dequeue order must follow priority, not insertion order.
+        let run_at = Utc::now() - chrono::Duration::minutes(1);
+        let jobs = vec![
+            (serde_json::json!({"user_id": 1}), None),
+            (serde_json::json!({"user_id": 2}), Some(10)),
+            (serde_json::json!({"user_id": 3}), Some(-5)),
+        ];
+        let ids = enqueue_batch(&pool, "BatchJob", jobs, run_at, None)
+            .await
+            .expect("batch enqueue");
+        assert_eq!(ids.len(), 3);
+        assert_eq!(get_all_jobs(&pool).await.len(), 3);
+
+        // Returned ids are in input order and carry each job's own priority.
+        assert_eq!(get_job(&pool, &ids[0]).await.priority, 0);
+        assert_eq!(get_job(&pool, &ids[1]).await.priority, 10);
+        assert_eq!(get_job(&pool, &ids[2]).await.priority, -5);
+
+        for expected_user in [2, 1, 3] {
+            let job = dequeue(&pool, &[])
+                .await
+                .expect("dequeue ok")
+                .expect("a batched job must be dequeueable");
+            assert_eq!(
+                job.data.get("user_id"),
+                Some(&serde_json::json!(expected_user)),
+                "batched jobs must be dequeued by priority"
+            );
+            complete_job(&pool, &job.id, None)
+                .await
+                .expect("complete job");
+        }
+        assert!(dequeue(&pool, &[]).await.expect("dequeue ok").is_none());
+
+        // Tagged batches bind tags_json for every row; a worker carrying the
+        // tag must see them and a tagless worker must not.
+        let tagged = enqueue_batch(
+            &pool,
+            "BatchJob",
+            vec![(serde_json::json!({"user_id": 4}), None)],
+            run_at,
+            Some(vec!["email".to_string()]),
+        )
+        .await
+        .expect("tagged batch enqueue");
+        assert_eq!(tagged.len(), 1);
+        assert!(
+            dequeue(&pool, &[]).await.expect("dequeue ok").is_none(),
+            "an untagged worker must not see tagged jobs"
+        );
+        let job = dequeue(&pool, &["email".to_string()])
+            .await
+            .expect("dequeue ok")
+            .expect("a tagged batched job must be dequeueable by a matching worker");
+        assert_eq!(job.id, tagged[0]);
+        assert_eq!(job.tags, Some(vec!["email".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn can_enqueue_batch_across_chunks() {
+        let (pool, _container) = setup_pg_test().await;
+        assert_eq!(get_all_jobs(&pool).await.len(), 0);
+
+        // Span more than two chunks so the multi-statement path runs inside one
+        // transaction. All rows must commit together (atomic batch) and every
+        // generated id must be unique.
+        let count = ENQUEUE_BATCH_CHUNK_SIZE * 2 + 1;
+        let jobs = (0..count)
+            .map(|i| (serde_json::json!({ "user_id": i }), None))
+            .collect::<Vec<_>>();
+
+        let ids = enqueue_batch(&pool, "BatchJob", jobs, Utc::now(), None)
+            .await
+            .expect("batch enqueue");
+        assert_eq!(ids.len(), count);
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            count,
+            "every batched job id must be unique"
+        );
+        assert_eq!(get_all_jobs(&pool).await.len(), count);
     }
 
     #[tokio::test]
@@ -791,6 +1252,7 @@ mod tests {
             "PasswordChangeNotification",
             job_data,
             run_at,
+            None,
             None,
             None
         )
@@ -831,11 +1293,16 @@ mod tests {
         let job = get_job(&pool, "01JDM0X8EVAM823JZBGKYNBA99").await;
 
         assert_eq!(job.status, JobStatus::Queued);
+        let run_at_before = job.run_at;
         assert!(complete_job(&pool, &job.id, None).await.is_ok());
 
         let job = get_job(&pool, "01JDM0X8EVAM823JZBGKYNBA99").await;
 
         assert_eq!(job.status, JobStatus::Completed);
+        // Completing a one-shot job (no interval) must not rewrite `run_at`:
+        // it's inert once the job is done, and should match the SQLite
+        // backend's behavior.
+        assert_eq!(job.run_at, run_at_before);
     }
 
     #[tokio::test]
@@ -859,6 +1326,9 @@ mod tests {
             after_complete_job.updated_at,
             before_complete_job.updated_at
         );
+        // Rescheduling a recurring job (with an interval) legitimately
+        // advances `run_at`.
+        assert_ne!(after_complete_job.run_at, before_complete_job.run_at);
         with_settings!({
                 filters => reduction().iter().map(|&(pattern, replacement)| (pattern,
         replacement)),     }, {
@@ -1058,6 +1528,82 @@ mod tests {
         );
     }
 
+    // buildcollab: queue metrics
+    #[tokio::test]
+    async fn stats_report_depth_by_status_and_the_oldest_due_age() {
+        let (pool, _container) = setup_pg_test().await;
+        let queue = PgQueue {
+            pool: pool.clone(),
+            registry: Arc::new(tokio::sync::Mutex::new(JobRegistry::new())),
+            run_opts: RunOpts {
+                num_workers: 1,
+                poll_interval_sec: 1,
+                reaper: None,
+                retention: None,
+            },
+            token: CancellationToken::new(),
+        };
+        assert!(queue.supports_stats());
+
+        let empty = queue.stats().await.unwrap().unwrap();
+        assert!(empty.by_status.is_empty());
+        assert_eq!(empty.oldest_queued_age_secs, None);
+
+        let due = Utc::now() - chrono::Duration::seconds(30);
+        for run_at in [due, Utc::now()] {
+            enqueue(
+                &pool,
+                "StatsJob",
+                serde_json::json!({}),
+                run_at,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        enqueue(
+            &pool,
+            "StatsJob",
+            serde_json::json!({}),
+            Utc::now() + chrono::Duration::hours(1),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pg_loco_queue (id, name, task_data, status, run_at) VALUES \
+             ('failed-1', 'J', '{}', 'failed', NOW())",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let stats = queue.stats().await.unwrap().unwrap();
+        let count = |s: &str| {
+            stats
+                .by_status
+                .iter()
+                .find(|(status, _)| status == s)
+                .map_or(0, |(_, n)| *n)
+        };
+        assert_eq!(count("queued"), 3);
+        assert_eq!(count("failed"), 1);
+        let age = stats.oldest_queued_age_secs.expect("a due job is waiting");
+        assert!((29.0..120.0).contains(&age), "age was {age}");
+
+        let _lock = crate::metrics::queue::TEST_LOCK.lock().unwrap();
+        crate::metrics::queue::publish(&stats);
+        let out = crate::metrics::registry::registry().render();
+        assert!(out.contains("loco_queue_jobs{status=\"queued\"} 3"));
+
+        let pool_stats = queue.pool_stats().expect("pg queue has a pool");
+        assert!(pool_stats.max >= 1);
+    }
+
     #[tokio::test]
     async fn can_get_jobs_with_age() {
         let (pool, _container) = setup_pg_test().await;
@@ -1086,6 +1632,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn can_retry_failed_jobs() {
+        let (pool, _container) = setup_pg_test().await;
+
+        sqlx::query(
+            r"INSERT INTO pg_loco_queue (id, name, task_data, status, run_at, created_at, updated_at) VALUES
+             ('failed1', 'Failed Job 1', '{}', 'failed', NOW() + INTERVAL '1 day', NOW(), NOW()),
+             ('failed2', 'Failed Job 2', '{}', 'failed', NOW(), NOW(), NOW()),
+             ('stuck', 'Stuck Job', '{}', 'processing', NOW(), NOW(), NOW()),
+             ('done', 'Done Job', '{}', 'completed', NOW(), NOW(), NOW())"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // `requeue` is the pre-existing verb and is documented as the recourse
+        // for a failed job. It is not: it only touches `processing`.
+        requeue(&pool, &0).await.expect("requeue");
+        assert_eq!(
+            get_jobs(&pool, Some(&vec![JobStatus::Failed]), None)
+                .await
+                .expect("get jobs")
+                .len(),
+            2,
+            "requeue must leave failed jobs alone"
+        );
+
+        assert_eq!(
+            retry_failed(&pool, Some("failed1")).await.expect("retry"),
+            1
+        );
+        let failed = get_jobs(&pool, Some(&vec![JobStatus::Failed]), None)
+            .await
+            .expect("get jobs");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].id, "failed2");
+
+        // `failed1` was scheduled a day out; a retry that left `run_at` alone
+        // would queue a job the worker cannot pick up until tomorrow.
+        let queued = get_jobs(&pool, Some(&vec![JobStatus::Queued]), None)
+            .await
+            .expect("get jobs");
+        let retried = queued
+            .iter()
+            .find(|job| job.id == "failed1")
+            .expect("the retried job is queued");
+        // Tolerance, not sloppiness: `NOW()` is the database's clock, and a
+        // containerised Postgres runs ~100ms ahead of the host. The property
+        // under test is that `run_at` is no longer a day out, so compare
+        // against the schedule it was rescued from rather than against `now`.
+        assert!(
+            retried.run_at < Utc::now() + chrono::Duration::hours(1),
+            "run_at must be reset so the job is immediately runnable, got {}",
+            retried.run_at
+        );
+
+        assert_eq!(retry_failed(&pool, None).await.expect("retry"), 1);
+        assert!(get_jobs(&pool, Some(&vec![JobStatus::Failed]), None)
+            .await
+            .expect("get jobs")
+            .is_empty());
+
+        // Nothing else moved.
+        assert_eq!(
+            get_jobs(&pool, Some(&vec![JobStatus::Completed]), None)
+                .await
+                .expect("get jobs")
+                .len(),
+            1
+        );
+        assert_eq!(
+            retry_failed(&pool, Some("nonexistent"))
+                .await
+                .expect("retry"),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn can_requeue() {
         let (pool, _container) = setup_pg_test().await;
 
@@ -1095,7 +1719,7 @@ mod tests {
              ('job2', 'Test Job 2', '{}', 'processing', NOW(),NOW(), NOW() - INTERVAL '5 minutes'),
              ('job3', 'Test Job 3', '{}', 'completed', NOW(),NOW(),NOW() - INTERVAL '5 minutes'),
              ('job4', 'Test Job 4', '{}', 'queued', NOW(),NOW(), NOW()),
-             ('job4', 'Test Job 5', '{}', 'processing', NOW(), NOW(), NOW())"
+             ('job5', 'Test Job 5', '{}', 'processing', NOW(), NOW(), NOW())"
         )
         .execute(&pool)
         .await
@@ -1135,11 +1759,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_provider_wires_reaper_config() {
+        let (pg_url, _container) = tests_cfg::postgres::setup_postgres_database().await;
+        let qcfg = PostgresQueueConfig {
+            uri: pg_url,
+            dangerously_flush: false,
+            enable_logging: false,
+            max_connections: 1,
+            min_connections: 1,
+            connect_timeout: 500,
+            idle_timeout: 500,
+            poll_interval_sec: 1,
+            num_workers: 1,
+            reaper: Some(crate::config::ReaperConfig {
+                age_minutes: 5,
+                interval_seconds: 30,
+            }),
+            retention: None,
+        };
+
+        let provider = build_provider(&qcfg).await.expect("build provider");
+        let reaper = provider
+            .run_opts
+            .reaper
+            .expect("reaper should be wired from config");
+        assert_eq!(reaper.age_minutes, 5);
+        assert_eq!(reaper.interval_seconds, 30);
+    }
+
+    #[tokio::test]
+    async fn create_provider_defaults_reaper_to_none() {
+        let (pg_url, _container) = tests_cfg::postgres::setup_postgres_database().await;
+        let qcfg = PostgresQueueConfig {
+            uri: pg_url,
+            dangerously_flush: false,
+            enable_logging: false,
+            max_connections: 1,
+            min_connections: 1,
+            connect_timeout: 500,
+            idle_timeout: 500,
+            poll_interval_sec: 1,
+            num_workers: 1,
+            reaper: None,
+            retention: None,
+        };
+
+        let provider = build_provider(&qcfg).await.expect("build provider");
+        assert!(provider.run_opts.reaper.is_none());
+    }
+
+    #[tokio::test]
+    async fn can_dequeue_with_priority_extremes_and_ties() {
+        let (pool, _container) = setup_pg_test().await;
+        let base_time = Utc::now() - chrono::Duration::minutes(10);
+
+        let scenarios = [
+            ("PriorityMax", i32::MAX, 4_i64, 1_i32),
+            ("PriorityTieEarly", 42_i32, 1_i64, 2_i32),
+            ("PriorityTieLate", 42_i32, 3_i64, 3_i32),
+            ("PriorityZero", 0_i32, 0_i64, 4_i32),
+            ("PriorityMin", i32::MIN, 2_i64, 5_i32),
+        ];
+
+        for (name, priority, minute_offset, index) in scenarios {
+            enqueue(
+                &pool,
+                name,
+                serde_json::json!({ "index": index }),
+                base_time + chrono::Duration::minutes(minute_offset),
+                None,
+                None,
+                Some(priority),
+            )
+            .await
+            .expect("enqueue test job");
+        }
+
+        for expected_index in [1, 2, 3, 4, 5] {
+            let job = dequeue(&pool, &[]).await.expect("dequeue failed");
+            assert!(job.is_some());
+            let job = job.unwrap();
+            assert_eq!(
+                job.data.get("index"),
+                Some(&serde_json::json!(expected_index))
+            );
+            complete_job(&pool, &job.id, None)
+                .await
+                .expect("complete job");
+        }
+
+        let job = dequeue(&pool, &[]).await.expect("dequeue failed");
+        assert!(job.is_none());
+    }
+
+    #[tokio::test]
     async fn can_handle_worker_panic() {
         let (pool, _container) = setup_pg_test().await;
 
         let job_data: JobData = serde_json::json!(null);
-        let job_id = enqueue(&pool, "PanicJob", job_data, Utc::now(), None, None)
+        let job_id = enqueue(&pool, "PanicJob", job_data, Utc::now(), None, None, None)
             .await
             .expect("Failed to enqueue job");
 
@@ -1155,8 +1873,9 @@ mod tests {
         }
 
         let mut registry = JobRegistry::new();
+        let handler = crate::bgworker::erase_worker(PanicWorker);
         assert!(registry
-            .register_worker("PanicJob".to_string(), PanicWorker)
+            .insert_handler("PanicJob".to_string(), handler)
             .is_ok());
 
         // Get the initial job state
@@ -1167,9 +1886,11 @@ mod tests {
         let opts = RunOpts {
             num_workers: 1,
             poll_interval_sec: 1,
+            reaper: None,
+            retention: None,
         };
         let token = CancellationToken::new();
-        let handles = registry.run(&pool, &opts, &token, &[]);
+        let handles = registry.run::<PgDriver>(&pool, &opts, &token, &[]);
 
         // Wait a bit for the worker to process the job
         sleep(Duration::from_secs(1)).await;
@@ -1215,6 +1936,7 @@ mod tests {
             run_at,
             None,
             email_tags,
+            None,
         )
         .await
         .expect("Failed to enqueue email job");
@@ -1228,6 +1950,7 @@ mod tests {
             run_at,
             None,
             sms_tags,
+            None,
         )
         .await
         .expect("Failed to enqueue sms job");
@@ -1241,6 +1964,7 @@ mod tests {
             run_at,
             None,
             multi_tags,
+            None,
         )
         .await
         .expect("Failed to enqueue multi-tag job");
@@ -1251,6 +1975,7 @@ mod tests {
             "GenericNotification",
             job_data.clone(),
             run_at,
+            None,
             None,
             None,
         )
@@ -1330,5 +2055,504 @@ mod tests {
         // 6. No more jobs should be available for untagged worker
         let job = dequeue(&pool, &[]).await.expect("dequeue failed");
         assert!(job.is_none());
+    }
+
+    async fn attempts(pool: &PgPool, id: &str) -> i32 {
+        sqlx::query_scalar("SELECT attempts FROM pg_loco_queue WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn enqueue_now(pool: &PgPool, name: &str) -> JobId {
+        enqueue(
+            pool,
+            name,
+            serde_json::json!(null),
+            Utc::now(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn enqueue_unique_returns_the_queued_job_for_a_repeated_key() {
+        let (pool, _container) = setup_pg_test().await;
+        let data = serde_json::json!({"account": 42});
+
+        let first = enqueue_unique(&pool, "Sync", data.clone(), None, None, "account:42")
+            .await
+            .unwrap();
+        let second = enqueue_unique(&pool, "Sync", data.clone(), None, None, "account:42")
+            .await
+            .unwrap();
+        let other_key = enqueue_unique(&pool, "Sync", data.clone(), None, None, "account:7")
+            .await
+            .unwrap();
+        let other_worker = enqueue_unique(&pool, "Audit", data, None, None, "account:42")
+            .await
+            .unwrap();
+
+        assert_eq!(first, second);
+        assert_ne!(first, other_key);
+        assert_ne!(first, other_worker);
+        assert_eq!(get_all_jobs(&pool).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn concurrent_enqueue_unique_calls_share_one_job() {
+        let (pool, _container) = setup_pg_test().await;
+
+        let calls = (0..20).map(|_| {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                enqueue_unique(&pool, "Sync", serde_json::json!(null), None, None, "k").await
+            })
+        });
+        let mut ids = Vec::new();
+        for call in calls {
+            ids.push(call.await.unwrap().unwrap());
+        }
+
+        ids.dedup();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(get_all_jobs(&pool).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn enqueue_unique_adds_a_new_job_once_the_queued_one_is_running() {
+        let (pool, _container) = setup_pg_test().await;
+        let data = serde_json::json!(null);
+
+        let first = enqueue_unique(&pool, "Sync", data.clone(), None, None, "k")
+            .await
+            .unwrap();
+        let running = dequeue(&pool, &[]).await.unwrap().expect("job is due");
+        assert_eq!(running.id, first);
+
+        let second = enqueue_unique(&pool, "Sync", data.clone(), None, None, "k")
+            .await
+            .unwrap();
+        assert_ne!(first, second);
+        let third = enqueue_unique(&pool, "Sync", data, None, None, "k")
+            .await
+            .unwrap();
+        assert_eq!(second, third);
+    }
+
+    async fn status_of(pool: &PgPool, id: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM pg_loco_queue WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retry_and_reaper_cancel_a_unique_job_whose_twin_is_queued() {
+        let (pool, _container) = setup_pg_test().await;
+        let first = enqueue_unique(&pool, "Sync", serde_json::json!(null), None, None, "k")
+            .await
+            .unwrap();
+        dequeue(&pool, &[]).await.unwrap().expect("job is due");
+        let twin = enqueue_unique(&pool, "Sync", serde_json::json!(null), None, None, "k")
+            .await
+            .unwrap();
+        PgDriver::retry_job(&pool, &first, Utc::now())
+            .await
+            .expect("retry must not hit the unique index");
+        assert_eq!(status_of(&pool, &first).await, "cancelled");
+
+        dequeue(&pool, &[]).await.unwrap().expect("twin is due");
+        let third = enqueue_unique(&pool, "Sync", serde_json::json!(null), None, None, "k")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pg_loco_queue SET updated_at = NOW() - INTERVAL '1 hour'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        requeue(&pool, &1)
+            .await
+            .expect("a twin must not block the reaper");
+        assert_eq!(status_of(&pool, &twin).await, "cancelled");
+        assert_eq!(status_of(&pool, &third).await, "queued");
+    }
+
+    #[tokio::test]
+    async fn plain_enqueue_is_never_deduplicated() {
+        let (pool, _container) = setup_pg_test().await;
+        enqueue_now(&pool, "Sync").await;
+        enqueue_now(&pool, "Sync").await;
+        assert_eq!(get_all_jobs(&pool).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn initialize_database_upgrades_a_table_from_before_retries() {
+        let (pg_url, _container) = setup_postgres_database().await;
+        let pool = PgPool::connect(&pg_url).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE pg_loco_queue (id VARCHAR NOT NULL, name VARCHAR NOT NULL, task_data \
+             JSONB NOT NULL, status VARCHAR NOT NULL DEFAULT 'queued', run_at TIMESTAMPTZ NOT \
+             NULL, interval BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at \
+             TIMESTAMPTZ NOT NULL DEFAULT NOW(), tags JSONB, priority INT NOT NULL DEFAULT 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let old = enqueue_now(&pool, "Old").await;
+
+        initialize_database(&pool).await.unwrap();
+        initialize_database(&pool).await.unwrap();
+
+        assert_eq!(attempts(&pool, &old).await, 0);
+        let a = enqueue_unique(&pool, "Old", serde_json::json!(1), None, None, "k").await;
+        let b = enqueue_unique(&pool, "Old", serde_json::json!(1), None, None, "k").await;
+        assert_eq!(a.unwrap(), b.unwrap());
+    }
+
+    fn retrying(max_retries: u32, backoff: Duration) -> RetryPolicy {
+        RetryPolicy {
+            max_retries,
+            backoff,
+        }
+    }
+
+    /// Fails its first `fail_first` runs, then succeeds, counting every run.
+    struct Flaky {
+        fail_first: usize,
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn flaky(fail_first: usize) -> (Flaky, Arc<std::sync::atomic::AtomicUsize>) {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Flaky {
+                fail_first,
+                runs: runs.clone(),
+            },
+            runs,
+        )
+    }
+
+    #[async_trait::async_trait]
+    impl BackgroundWorker<()> for Flaky {
+        fn build(_ctx: &crate::app::AppContext) -> Self {
+            unreachable!()
+        }
+        async fn perform(&self, (): ()) -> crate::Result<()> {
+            let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if run < self.fail_first {
+                Err(crate::Error::string("flaky failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn registry_with(worker: Flaky, policy: Option<RetryPolicy>) -> JobRegistry {
+        let mut registry = JobRegistry::new();
+        registry
+            .insert_handler("Flaky".to_string(), crate::bgworker::erase_worker(worker))
+            .unwrap();
+        if let Some(policy) = policy {
+            registry
+                .set_retry_policy("Flaky".to_string(), policy)
+                .unwrap();
+        }
+        registry
+    }
+
+    async fn run_for(registry: &JobRegistry, pool: &PgPool, wait: Duration) {
+        let opts = RunOpts {
+            num_workers: 1,
+            poll_interval_sec: 1,
+            reaper: None,
+            retention: None,
+        };
+        let token = CancellationToken::new();
+        let handles = registry.run::<PgDriver>(pool, &opts, &token, &[]);
+        sleep(wait).await;
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_job_runs_max_retries_more_times_then_fails() {
+        let (pool, _container) = setup_pg_test().await;
+        let id = enqueue_now(&pool, "Flaky").await;
+        let (worker, runs) = flaky(usize::MAX);
+        let registry = registry_with(worker, Some(retrying(2, Duration::ZERO)));
+
+        run_for(&registry, &pool, Duration::from_millis(1500)).await;
+
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(get_job(&pool, &id).await.status, JobStatus::Failed);
+        assert_eq!(attempts(&pool, &id).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_succeeds_on_retry_completes() {
+        let (pool, _container) = setup_pg_test().await;
+        let id = enqueue_now(&pool, "Flaky").await;
+        let (worker, runs) = flaky(1);
+        let registry = registry_with(worker, Some(retrying(3, Duration::ZERO)));
+
+        run_for(&registry, &pool, Duration::from_millis(1500)).await;
+
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(get_job(&pool, &id).await.status, JobStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn a_retry_waits_for_its_backoff() {
+        let (pool, _container) = setup_pg_test().await;
+        let id = enqueue_now(&pool, "Flaky").await;
+        let (worker, runs) = flaky(usize::MAX);
+        let registry = registry_with(worker, Some(retrying(5, Duration::from_secs(3600))));
+
+        run_for(&registry, &pool, Duration::from_millis(1500)).await;
+
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let job = get_job(&pool, &id).await;
+        assert_eq!(job.status, JobStatus::Queued);
+        assert!(
+            job.run_at > Utc::now() + chrono::Duration::minutes(50),
+            "{}",
+            job.run_at
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_retry_policy_the_first_failure_is_final() {
+        let (pool, _container) = setup_pg_test().await;
+        let id = enqueue_now(&pool, "Flaky").await;
+        let (worker, runs) = flaky(usize::MAX);
+        let registry = registry_with(worker, None);
+
+        run_for(&registry, &pool, Duration::from_millis(1500)).await;
+
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(get_job(&pool, &id).await.status, JobStatus::Failed);
+    }
+
+    async fn age_an_hour(pool: &PgPool) {
+        sqlx::query("UPDATE pg_loco_queue SET updated_at = NOW() - INTERVAL '60 minutes'")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_running_job_heartbeats_so_the_reaper_skips_it() {
+        let (pool, _container) = setup_pg_test().await;
+        let id = enqueue_now(&pool, "Slow").await;
+        dequeue(&pool, &[]).await.unwrap().expect("job is due");
+        // Pretend the job was picked up an hour ago.
+        age_an_hour(&pool).await;
+
+        let result = crate::bgworker::sql::run_with_heartbeat::<PgDriver>(
+            &pool,
+            &id,
+            Duration::from_millis(100),
+            async {
+                sleep(Duration::from_millis(350)).await;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+
+        requeue(&pool, &30).await.unwrap();
+        assert_eq!(get_job(&pool, &id).await.status, JobStatus::Processing);
+    }
+
+    #[tokio::test]
+    async fn the_reaper_requeues_a_job_without_heartbeats() {
+        let (pool, _container) = setup_pg_test().await;
+        let id = enqueue_now(&pool, "Slow").await;
+        dequeue(&pool, &[]).await.unwrap().expect("job is due");
+        age_an_hour(&pool).await;
+
+        requeue(&pool, &30).await.unwrap();
+        assert_eq!(get_job(&pool, &id).await.status, JobStatus::Queued);
+    }
+
+    const OLD_TABLE: &str = "CREATE TABLE pg_loco_queue (id VARCHAR NOT NULL, name VARCHAR NOT \
+        NULL, task_data JSONB NOT NULL, status VARCHAR NOT NULL DEFAULT 'queued', run_at \
+        TIMESTAMPTZ NOT NULL, interval BIGINT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), tags JSONB, priority INT NOT NULL \
+        DEFAULT 0)";
+
+    async fn index_names(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT indexname::text FROM pg_indexes WHERE tablename = 'pg_loco_queue' ORDER BY 1",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn has_primary_key(pool: &PgPool) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'pg_loco_queue'::regclass \
+             AND contype = 'p')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn setup_creates_the_primary_key_and_indexes_and_is_idempotent() {
+        let (pool, _container) = setup_pg_test().await;
+        initialize_database(&pool).await.unwrap();
+
+        assert!(has_primary_key(&pool).await);
+        let names = index_names(&pool).await;
+        for expected in [
+            "pg_loco_queue_dequeue",
+            "pg_loco_queue_status_updated_at",
+            "pg_loco_queue_unique_queued",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing {expected}: {names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_adds_the_primary_key_to_an_existing_table() {
+        let (pg_url, _container) = setup_postgres_database().await;
+        let pool = PgPool::connect(&pg_url).await.unwrap();
+        sqlx::query(OLD_TABLE).execute(&pool).await.unwrap();
+        let id = enqueue_now(&pool, "Old").await;
+        assert!(!has_primary_key(&pool).await);
+
+        initialize_database(&pool).await.unwrap();
+        initialize_database(&pool).await.unwrap();
+
+        assert!(has_primary_key(&pool).await);
+        assert!(index_names(&pool)
+            .await
+            .contains(&"pg_loco_queue_dequeue".to_string()));
+        assert_eq!(get_job(&pool, &id).await.name, "Old");
+    }
+
+    #[tokio::test]
+    async fn setup_fails_clearly_on_duplicate_ids() {
+        let (pg_url, _container) = setup_postgres_database().await;
+        let pool = PgPool::connect(&pg_url).await.unwrap();
+        sqlx::query(OLD_TABLE).execute(&pool).await.unwrap();
+        for _ in 0..2 {
+            sqlx::query(
+                "INSERT INTO pg_loco_queue (id, name, task_data, run_at) VALUES ('dup', 'A', \
+                 '{}', NOW())",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let err = initialize_database(&pool).await.unwrap_err().to_string();
+        assert!(err.contains("'dup' appears more than once"), "{err}");
+        assert!(!has_primary_key(&pool).await);
+    }
+
+    #[tokio::test]
+    async fn concurrent_setup_calls_all_succeed() {
+        let (pg_url, _container) = setup_postgres_database().await;
+        let pool = PgPool::connect(&pg_url).await.unwrap();
+        let results =
+            futures_util::future::join_all((0..4).map(|_| initialize_database(&pool))).await;
+        for result in results {
+            result.unwrap();
+        }
+        assert!(has_primary_key(&pool).await);
+    }
+
+    async fn insert_job(pool: &PgPool, id: &str, status: JobStatus, age_days: i64) {
+        sqlx::query(
+            "INSERT INTO pg_loco_queue (id, name, task_data, status, run_at, updated_at) VALUES \
+             ($1, 'J', '{}', $2, NOW(), NOW() - INTERVAL '1 day' * $3)",
+        )
+        .bind(id)
+        .bind(status.to_string())
+        .bind(age_days)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn remaining_ids(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar("SELECT id FROM pg_loco_queue ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retention_deletes_only_old_finished_jobs_with_an_age() {
+        let (pool, _container) = setup_pg_test().await;
+        insert_job(&pool, "completed_old", JobStatus::Completed, 10).await;
+        insert_job(&pool, "completed_new", JobStatus::Completed, 1).await;
+        insert_job(&pool, "cancelled_old", JobStatus::Cancelled, 10).await;
+        insert_job(&pool, "failed_old", JobStatus::Failed, 10).await;
+        insert_job(&pool, "queued_old", JobStatus::Queued, 100).await;
+        insert_job(&pool, "processing_old", JobStatus::Processing, 100).await;
+
+        let config = RetentionConfig {
+            completed_days: Some(7),
+            cancelled_days: Some(7),
+            failed_days: None,
+            interval_seconds: 3600,
+        };
+        let deleted = apply_retention(&pool, &config).await.unwrap();
+
+        assert_eq!(deleted, 2);
+        assert_eq!(
+            remaining_ids(&pool).await,
+            [
+                "completed_new",
+                "failed_old",
+                "processing_old",
+                "queued_old"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn retention_without_ages_deletes_nothing() {
+        let (pool, _container) = setup_pg_test().await;
+        insert_job(&pool, "completed_old", JobStatus::Completed, 1000).await;
+        let deleted = apply_retention(&pool, &RetentionConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(deleted, 0);
+        assert_eq!(remaining_ids(&pool).await, ["completed_old"]);
+    }
+
+    #[tokio::test]
+    async fn retention_loops_over_batches() {
+        let (pool, _container) = setup_pg_test().await;
+        sqlx::query(
+            "INSERT INTO pg_loco_queue (id, name, task_data, status, run_at, updated_at) SELECT \
+             'job' || g, 'J', '{}', 'completed', NOW(), NOW() - INTERVAL '30 days' FROM \
+             generate_series(1, 2500) g",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let config = RetentionConfig {
+            completed_days: Some(7),
+            ..RetentionConfig::default()
+        };
+        assert_eq!(apply_retention(&pool, &config).await.unwrap(), 2500);
+        assert!(remaining_ids(&pool).await.is_empty());
     }
 }

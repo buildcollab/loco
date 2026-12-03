@@ -1,78 +1,1235 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `cargo loco generate channel <name>` scaffolds a cable channel (`src/channels/<name>.rs`) and registers it; the first run also adds the `channels` module and the `Hooks::register_channels` impl. `cargo loco generate agent <name>` scaffolds an agent (`src/agents/<name>/`), the registry, the controller mount and the agent-tables migration. Both need their feature (`cable`, `agui`) on `loco-rs`; the generator's message says so. Nothing is added to the starter apps `loco new` creates.
+
+- `agui` feature (implies `cable`): `loco_rs::agui`, an agent runtime. Declare an `Agent` (model, system prompt, typed tools, lifecycle hooks, subagents) and register it in an `AgentRegistry`. An agent is streamed to a frontend over the [AG-UI protocol](https://docs.ag-ui.com) with `agui::controller::routes`, or run from code with `agui::worker::start_run` / `run_job::<T>`, which returns a typed result. Every run is recorded as an `AgentTask` (`submitted`, `working`, `input_required`, `completed`, `failed`, `canceled`, `rejected`) on the `agent_runs` row, resumable (a reconnecting client replays from a sequence number, or is resynced from a snapshot) and cancellable, runs once per conversation at a time, and can execute durably on the background-worker queue (`agui.execution: worker`) with a lease so an abandoned run is recovered. The multi-node run hub (`agui.hub.kind: cable`) streams live events over the app's cable and keeps only a snapshot on the task record. Also: `ToolAuthorizer` and `PermissionRules` (deny, ask, allow), approval interrupts that only the run's starter may answer, tenant `ScopeResolver`, memory, artifacts and context tools, a stub provider for tests, and `cargo loco generate agent <name>`. An LLM provider is configured under `agui.provider` (OpenRouter, OpenAI, any OpenAI-compatible endpoint, or `stub`). The HTTP client is reqwest 0.13 on rustls, with ring made the process-default TLS provider unless the app installed another. On shutdown the default `Hooks::serve` calls `agui::shutdown`, which ends open run streams; an app that overrides `serve` should call it. See "AI agents".
+- `a2a` feature: `loco_rs::agui::a2a` serves agents over the [A2A protocol](https://a2a-protocol.org) v1.0 (agent card, JSON-RPC and HTTP+JSON bindings, streaming, push notifications) on the [a2a-rs](https://github.com/a2aproject/a2a-rs) crates, and `A2aSubagent` makes a remote A2A agent a `Subagent`. Callers authenticate with the app's bearer JWT and are confined to their tenant.
+
+- `otel` feature: OTLP/HTTP trace export. A top-level `telemetry:` section (`service_name`, `resource`, `traces.{enable, endpoint, protocol, headers, sample_ratio, timeout_ms}`) builds a tracer provider inside Loco's logger initialisation, so an app no longer overrides `init_logger`; standard `OTEL_*` variables win over the config; spans are flushed on shutdown. Each job attempt runs in a `job.perform` span. Metrics stay pull-based on `/_metrics`: the Prometheus exporter and the `tracing` `MetricsLayer` were dropped. Off by default.
+
+- `/_server` and `/_metrics` monitoring endpoints, mounted by default next to `/_ping`, `/_health` and `/_readiness`. `/_server` returns a JSON manifest: application name and version, environment, the registered routes, and build metadata captured by `build.rs`. `/_metrics` renders a process-wide registry (counters, gauges, histograms, 500 series per family; overflow folds into `other` and is counted in `loco_metrics_dropped_series_total`). Loco installs the HTTP layer itself (`server.monitoring.http_metrics`) and emits `loco_http_*`, `loco_runtime_*`, `loco_instance_info`, `loco_db_pool_*`, `loco_queue_*` (depth is sampled from Postgres and SQLite queues), and with the features on `loco_agui_*` and `loco_cable_*`. Requests that match no route are labelled `path="unmatched"`, never the raw URI. `server.monitoring.token` requires `Authorization: Bearer` on both endpoints (constant-time compare; `401` otherwise), and `metrics.enable` / `server_info.enable` return `404` when off. Health endpoints stay open. With no token the endpoints are open and `/_server` lists every route, so set one in production. Override `Hooks::server_info_extras` and `Hooks::metrics` to add your own fields and metrics; `metrics::http::track` and `HttpMetrics::install` still work but are no longer needed. See "Monitor your app".
+
+- `cable` feature (and `cable_pg`, `cable_sqlt`, `cable_pgmq`, `cable_redis` backends, each implying `cable`): realtime pub/sub for WebSocket and SSE channels in `loco_rs::cable`. Adds `AppContext::cable` and `AppContextBuilder::cable`, the `Channel` trait and `ChannelRegistry`, `Hooks::register_channels`, a `cable:` config section, and the Axum `ws` feature, all behind `cable`. A Redis cable on `rediss://` uses the `redis_tls` feature like the Redis queue; cable installs no TLS provider of its own. See "Realtime channels with Cable".
+
+## 1.4.0 - 2026-11-30
+
+### Security
+
+- The local storage driver refuses keys that would leave its root: `..`, `.`, a drive prefix, a backslash or a NUL byte. Since 1.3.0 a key such as `uploads/../../config/production.yaml` reached files outside `storage.path`. Upgrade if your app passes a name from a request to `ctx.storage`. The storage guide's upload example now strips directories from the client's file name. Reported by @orshih6.
+
+### Added
+
+- `format::respond_to` and `format::respond_with`: one action answers HTML or JSON, like Rails' `respond_to`. The opt-in `respond_to` middleware serves any route as JSON under a prefix such as `/api/v1`, or at `<path>.json` with `extension: true` (off by default), turning redirects into `{"ok":true,"redirect":to}`, sign-in redirects into `401`, and HTML-only answers into `406`.
+- **Upgrading:** `middleware::Config` has a new `respond_to` field. Code that builds it as a struct literal without `..Default::default()` must add `respond_to: None`.
+- `forgery_protection` middleware, Rails' `protect_from_forgery`. It refuses cross-site `POST`/`PUT`/`PATCH`/`DELETE` with `403`, using `Sec-Fetch-Site` and falling back to `Origin` against `Host`, and takes `exempt` path prefixes and `trusted_origins`. `mode: token` (with `auth_session`) checks Rails-style authenticity tokens from the `authenticity_token` field or `X-CSRF-Token` header, with the `csrf_field()`, `csrf_meta_tags()` and `csrf_token()` Tera functions and a `CsrfToken` extractor. Off by default; on in the server-rendered starter.
+- `spa` middleware: serves a frontend build (e.g. `frontend/dist`) under a mount path, next to `static`. Client-side routes get `index.html`, missing files get a real `404`, hashed files under `assets/` are sent with `Cache-Control: public, max-age=31536000, immutable`, HTML and other files with `no-cache`. New clientside apps use it instead of `static`.
+- View helpers with Rails wording: `time_ago_in_words`, `distance_of_time_in_words`, `pluralize`, `to_sentence`, `ordinalize`, `number_with_delimiter` and `number_to_human`. Each is a Tera filter and a Rust function in `loco_rs::controller::views::helpers`. The time helpers take RFC 3339 strings, dates or Unix seconds, and `now=` for tests. `pluralize` replaces Tera's built-in filter but keeps its behaviour when no `word=` is given. `number_with_delimiter` gained `delimiter=` and `separator=`. (#1913)
+- Notifications: `Channel::slack_for(key)` and `Channel::webhook_for(key)` queue only a key. The URL, signing secret and headers are looked up through the app's `Destinations` (registered with `notifications::set_destinations`) when the job runs, so per-record secrets never reach the queue table and a rotated secret applies to jobs already queued. Existing channels and queued jobs are unchanged. Jobs from `_for` channels use new job payload variants that older workers cannot read, so in a rolling deploy upgrade the workers before, or together with, the web nodes that start using `_for` channels. A `_for` key that is gone when the delivery runs inline (`deliver_now`, `ForegroundBlocking`, recording) is counted as `skipped` in the `Report`.
+- `loco_rs::net::OutboundGuard`: refuse outbound requests to loopback, private, link-local and other non-public addresses, checked on the address actually connected to (resolver, redirects and IP-literal URLs). The equivalent of Ruby's `ssrf_filter`.
+- `SignedWebhook<S>` extractor: verifies HMAC-SHA256 signatures on incoming webhooks (GitHub-style, Stripe-style timestamped, and Loco's own notification webhooks) against secrets under `webhooks:` in config, with constant-time comparison and a replay window. A source with no entry or an empty secret answers `500` and logs an error naming the `webhooks.<name>.secret` key to set.
+- Live page updates in the style of Turbo Streams (`loco_rs::controller::turbo`):
+  - `TurboStream` / `TurboStreams` responses (`append`, `prepend`, `replace`, `update`, `remove` and more), which can render a Tera partial.
+  - A `TurboStreamRequest` extractor that detects Turbo requests from the `Accept` header.
+  - An in-process `Broadcaster`, kept in the shared store, that pushes streams to `<turbo-stream-source>` over server-sent events.
+  - Broadcasts do not reach other processes yet. See the new "Live page updates" how-to.
+
+### Changed
+
+- **Slack and webhook notifications refuse non-public addresses by default.** A delivery to `localhost`, `10.0.0.0/8`, `169.254.169.254` and similar is logged as a warning, dropped without retrying, and counted as `failed` when it runs inline. Allow specific hosts, IPs or CIDRs with `notifications.outbound.allow`, or everything with `notifications.outbound.allow_private: true`.
+
+  **Upgrading:** `cargo loco generate notifier` adds the allow list below only to config files that have no `notifications:` block yet, so an existing app does not get it. If you send to a receiver on your own machine in development, or to a test server with `stub: false` in tests, add it to `config/development.yaml` and `config/test.yaml` yourself:
+
+  ```yaml
+  notifications:
+    outbound:
+      allow: [localhost, 127.0.0.1, "::1"]
+  ```
+- **Slack and webhook notifications no longer use `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`**, even for public hosts: a proxy looks up the name out of the guard's reach. A deployment that reaches the internet only through a proxy will fail to deliver; a warning is logged when one of those variables is set. Open direct outbound access to Slack and your webhook hosts, or set `notifications.outbound.allow_private: true` to turn the guard off.
+- `config::Notifications` has a new public field, `outbound`. Code that builds it with a struct literal must add `outbound: Default::default()` or end with `..Notifications::default()`.
+- **Configurable signed-out handling.** `auth.session.navigational_formats`
+  (Devise's setting, default `[html]`) picks which requests `CurrentUser`
+  redirects to `sign_in_path` rather than answering `401` (`any` redirects
+  every request), and `auth.session.return_to_param` names the parameter it
+  adds. The return address is the full original path, under a nested router
+  too, with its `/` left unencoded. For anything
+  else, override `SessionUser::on_signed_out` (Devise's failure app);
+  `session::signed_out` is the default.
+- **`/auth/{provider}` origin.** `auth.oauth.origin_param` (OmniAuth's
+  `origin_param`, default `return_to_param`) renames the post-sign-in path
+  parameter. Without it, `SignIn::redirect_to` and `after_sign_in_path` come
+  first, then a same-site `Referer`. Both accept relative paths only. Boot
+  fails when the parameter is `remember` or not a plain name, or when
+  `auth.oauth.state_cookie_name` is not a valid cookie name.
+- **`sign_in` test helper** in `loco_rs::testing::prelude` (Devise's
+  `sign_in user`): signs a test server in as a user id on any session store.
+- `auth.oauth.state_cookie_name` sets the state cookie prefix.
+
+- **Breaking:** `OAuthHandler::on_failure` takes the callback request's
+  `&Parts` as its second argument, so a failure page can read headers or the
+  view engine. Add `_parts: &axum::http::request::Parts` to overrides.
+- The OAuth state cookie is encrypted (it carries the PKCE verifier), so
+  `auth_oauth` now enables `auth_session_encrypted`. A sign-in in flight
+  during the upgrade fails once with `invalid_state`; retrying works.
+- **Breaking for struct literals:** `SessionConfig`, `OAuthConfig`,
+  `oauth::StartParams` and `oauth::state::FlowState` have new public fields
+  (`return_to_param`, `navigational_formats`, `origin_param`,
+  `state_cookie_name`, `other`, `referer`). Code that builds them with a
+  struct literal must add them (`..Default::default()` works for the two
+  config structs).
+- Generated apps also get the skill under `.agents/skills/loco/`, alongside `.claude/skills/loco/`, for Zed, Cursor and other Agent Skills clients (#1857, @paoValle).
+
+## 1.3.1 - 2026-11-05
+
+### Fixed
+
+- **SQLite apps could fail to boot with `PoolTimedOut`.** 1.3.0 runs the
+  PRAGMAs on every new connection, and some of them read the database file,
+  so opening a connection waits on any other connection's lock for up to
+  `busy_timeout`. That wait counted against `connect_timeout` (500ms in
+  generated test configs), so a busy file failed boot instead of waiting.
+  SQLite pools now allow `busy_timeout` on top of the acquire timeout. Seen
+  as intermittent test failures, mostly on CI and Windows.
+
+## 1.3.0 - 2026-11-04
+
+Cuts what a generated app compiles. On a SQLite app with auth, workers and
+mail, a clean `cargo build` does 31% less compiler work (rustc instructions,
+1550 → 1072 billion), the first `cargo test` after it 34% less, the graph
+drops from 460 to 333 crates and `target/` from 2.7 GB to 1.9 GB. The
+no-database starter does 44% less on a clean build (1039 → 580) and goes
+from 336 to 210 crates. Six dependencies are replaced by
+small native code, each run side by side with the crate it replaces on a
+generated corpus before the crate went.
+
+**Upgrading:** nothing to do if you use `loco-rs`'s default features. If your
+`Cargo.toml` sets `default-features = false`, add whichever of the new
+features below your app uses: `db-postgres` if it talks to Postgres (database
+or `queue.kind: Postgres`), `compression` if it enables the
+`compression` middleware, and `generators` if you run `cargo loco generate`.
+For example:
+
+```toml
+loco-rs = { version = "...", default-features = false, features = [
+    "cli", "with-db", "db-postgres", "compression", "generators",
+] }
+```
+
+Leaving one out fails loudly rather than silently: `queue.kind: Postgres`
+becomes an unknown config variant, an enabled `compression` middleware is a
+boot error naming the missing feature, and `generate` is an unrecognized
+subcommand.
+
+### Breaking
+
+- **Scheduler `shell: false` jobs no longer go through a shell.** The binary
+  is run directly, so there is no shell expansion, and `run` is split into
+  arguments with POSIX quoting (backslashes in Windows paths must be
+  quoted). A line with unbalanced quotes is an error at scheduler start.
+- **`task::Vars` is `#[non_exhaustive]`.** It gained a private field for the
+  raw arguments, so build it with `Vars::from_cli_args`, `Vars::from_args` or
+  `Vars::default()` rather than a struct literal. `Task::run` is unchanged.
+- **Compression builds gzip only by default.** The `compression` middleware
+  used to speak brotli, deflate, gzip and zstd. Enable `compression-full` to
+  keep all four.
+- **sea-orm-migration without its CLI.** Loco, the app template and the
+  examples depend on it with `default-features = false`. An app that calls
+  `sea_orm_migration::cli` itself must enable its `cli` feature.
+- **Cron.** Loco parses cron itself. Runs land on the whole second, a `*`
+  inside a list (`*,5`) parses, and a bare `L` in day of week or a day field
+  of only commas is an error (croner accepted both, then never ran them).
+- **JWT types are Loco's own.** `JWTAlgorithm` no longer converts from
+  `jsonwebtoken::Algorithm`, errors are `auth::jwt::JWTError`, and
+  `ModelError::Jwt` wraps it. Tokens are byte-identical to the ones
+  jsonwebtoken issued; only HS256/384/512 were ever supported.
+- **`hash_password` and `verify_password` need `auth`.**
+  `hash::random_string` does not.
+- **`cargo_config` needs `with-db`.** It only served `cargo loco db
+  entities`.
+- **Storage.** The local and in-memory drivers run on `tokio::fs` and a map;
+  OpenDAL comes in only with `storage_opendal`, which `storage_aws_s3`,
+  `storage_azure` and `storage_gcp` turn on. `drivers::opendal_adapter` and
+  `Store` exist only with it. `StorageError` gains an `Io` variant.
+- **New default-on `mailer` feature.** It carries the mailer and lettre.
+  With `default-features = false`, list it if you send mail. Configuring a
+  mailer without it fails at boot with a message naming the feature.
+- **In-memory cache.** `Inmem::new(max_capacity)` replaces
+  `Inmem::from(moka::Cache)`; `InMemExpiry` and `Expiration` are gone.
+  `max_capacity` counts entries, as it always did; the docs said bytes.
+
+- **`cargo loco jobs purge` spares unfinished jobs.** Without `--status` it
+  used to delete old `queued` jobs too. It now deletes only completed, failed
+  and cancelled ones; pass `--status queued` (or `processing`) to purge those.
+- **Queue ids are unique.** `pg_loco_queue` and `sqlt_loco_queue` get a
+  primary key on `id` (a unique index on an existing SQLite table). Setup
+  stops with a message naming the id if an existing table holds duplicates.
+
+### Added
+
+- **Notifications** (#1889), behind the `notifications` feature.
+  - A `Notifier` trait with Slack, signed-webhook and email (with `mailer`)
+    channels. `deliver_later` enqueues on the background queue and retries
+    with exponential backoff; `deliver_now` sends inline. Webhooks are signed
+    with HMAC-SHA256 over `"{timestamp}.{body}"`, and `verify_signature`
+    checks them on the receiving side.
+  - A permanent 4xx (other than 408 and 429) is logged and dropped rather
+    than retried. Secrets and Slack URLs print `<redacted>` in `Debug`.
+  - `cargo loco generate notifier <name>`, and `notifications.stub` to record
+    deliveries in tests instead of sending them.
+  - `Queue::register_with_retry_policy` registers a worker with its own
+    retry policy (Postgres and SQLite queues).
+
+- **SQLite in production, the Rails 8 way** (#1832).
+  - The SQLite PRAGMAs now apply to every pooled connection, for the app
+    database and for the SQLite queue's own pool. Before, they ran once on
+    whichever connection the pool handed out, so `busy_timeout`,
+    `synchronous` and `foreign_keys` were missing on the rest. The defaults
+    are `journal_mode=WAL` (skipped for `:memory:`), `synchronous=NORMAL`,
+    `busy_timeout=5000`, `foreign_keys=ON`, `journal_size_limit`, `mmap_size`
+    and `cache_size`.
+  - `database.sqlite.pragmas` and `queue.pragmas` override or add PRAGMAs.
+    `database.run_on_start` still runs, after the defaults, but no longer
+    replaces them.
+  - **`cache.kind: Database`**, a cache in the app database (Postgres or
+    SQLite) with TTLs and batched sweeping of expired rows, in a `loco_cache`
+    table Loco creates itself. With the SQL queue it means a one-server app
+    needs no Redis.
+  - New how-to, "Run SQLite in production": the defaults, the single-writer
+    caveat and backups with Litestream.
+
+- **Task arguments are passed through raw.** `cargo loco task import *.csv
+  --dry-run` no longer fails on tokens that are not `key:value`. Every token
+  reaches the task through `Vars::args()` (feed it to `clap`, or use it as a
+  file list); `key:value` tokens still fill `vars.cli` and `cli_arg`.
+  (#1730, @pweaver)
+- **`.or_err("message")` in the prelude.** Turns a `Result` with any
+  `std::error::Error` into a `loco_rs::Result` with your message, keeping the
+  original as `source()`, and does the same for `Option`; `.or_err_with(||
+  ...)` builds the message lazily. Named so it never clashes with
+  `anyhow::Context`. (#1751)
+- **OAuth2 sign-in, signed cookies and `CurrentUser`** (#1884). Three
+  opt-in features. `auth_session` gives `SignedCookies`, a cookie-backed
+  `Session`, and `CurrentUser<U>` / `MaybeCurrentUser<U>` over
+  `SessionUser`, keyed off `auth.session.secret`; production refuses the
+  development default and `loco doctor` reports a missing or short secret.
+  `auth_session_encrypted` adds `EncryptedCookies`. `auth_oauth` adds
+  `/auth/{provider}`, its callback and `/auth/sign_out` for GitHub, Google
+  and generic providers, with PKCE, a per-provider state cookie, a same-site
+  `return_to` and an `OAuthHandler` trait (`on_sign_in`, `on_failure`).
+  `cargo loco generate oauth <provider>` writes and mounts the controller
+  and adds the provider to every environment's config.
+- **Server-side sessions and remember me** (#1842). `auth.session.store` is
+  `cookie` (default, nothing changes), `database` or `redis`. A server-side
+  store keeps the data on the server and puts only a signed random id in the
+  cookie, so `session.clear()` really ends a session and
+  `auth::session_store::sign_out_everywhere` ends all of a user's. The
+  `database` store creates `loco_sessions` and `loco_remember_tokens` itself
+  on first use and stores only a SHA-256 of the id (`with-db`; Postgres and
+  SQLite); `redis` needs `cache_redis`. A server-side session lives
+  `auth.session.ttl` (default one day, sliding) and its cookie has no
+  `Max-Age`; `max_age` applies to the cookie store only. Writes to an
+  existing session never recreate it, so a request in flight cannot undo a
+  sign-out, and a new user id rotates the session id by itself.
+  `Session::remember()?` and `auth.session.remember_for` add Devise-style
+  remember me: a rotating token with theft detection that tolerates parallel
+  requests and a lost response; the series keeps the lifetime it was
+  created with, and a replayed token revokes every session and series the
+  user has. The `redis` store needs a single node (no Cluster). `ttl: 0`,
+  a `remember_for` over 400 days or not longer than `ttl`
+  and equal cookie names are boot errors. Remember me with the `cookie` store is a boot
+  error (and `remember()` returns an error; `?remember=1` is ignored).
+  `Session`, `CurrentUser` and OAuth sign-in work unchanged on every store;
+  `?remember=1` on `/auth/{provider}` and `SignIn::remember()` opt in. A
+  server-side store needs the new `auth_session` middleware, which the
+  default stack includes. `Session::from_parts` is now `async`.
+- **Storage from config** (#1840, @robertazzopardi). A `storage:` block
+  picks the default driver: `kind: Local` (with `path`), `Aws`, `Gcp` or
+  `Azure`, behind their `storage_*` features. `Aws` takes an `endpoint` for
+  MinIO or R2, works without keys, and treats empty key strings as unset so
+  env-templated blanks fall back to environment or instance credentials.
+  Secrets print `<redacted>` in `Debug`. With no block, storage stays
+  `Null`, as before, and `Hooks::after_context` can still replace it.
+- **`db-postgres`, `compression` and `generators` features**, on by
+  default, plus `compression-full`, so apps built with
+  `default-features = false` can leave out dependencies they never use. The
+  mirror image of `db-sqlite` (#1828), and the "feature-flag heavy
+  middleware" item from #937.
+  - `db-postgres`: the Postgres SeaORM/sqlx drivers, the Postgres queue and
+    Postgres test helpers. A SQLite-only app skips `sqlx-postgres`.
+  - `compression`: the `compression` middleware, gzip only.
+    `compression-full` adds brotli, deflate and zstd, and with them a C build
+    of libzstd.
+  - `generators`: `cargo loco generate`. `loco-gen` pulls a second (Tera 1)
+    template engine through `rrgen` and was compiled into release builds,
+    where `generate` does not exist.
+
+  `loco new` lists `generators` and `compression` whenever it emits
+  `default-features = false`, and `db-postgres` for a Postgres queue.
+- **Unique jobs.** `Queue::enqueue_unique` and
+  `BackgroundWorker::perform_later_unique`: a queued job with the same worker
+  and key absorbs repeat enqueues. A partial unique index enforces it, so
+  concurrent callers share one job, and a new one can queue while the
+  previous one runs. SQL queues only; Redis returns an error.
+- **Retries with backoff.** `BackgroundWorker::max_retries` and
+  `retry_backoff` requeue a failed job with exponential backoff, capped at
+  one hour. The defaults keep failing on the first error.
+- **Heartbeats.** A running job refreshes `updated_at`, so the reaper only
+  requeues jobs whose worker died.
+- **Queue indexes (#1849).** The Postgres and SQLite queues create a partial
+  index for the dequeue scan and a `(status, updated_at)` index for the
+  reaper and retention, plus the primary key above. Dequeue and
+  complete/fail no longer scan the whole table. On Postgres, setup runs in
+  one transaction under an advisory lock, so apps starting together are
+  safe; on an existing table it takes a brief write lock while the primary
+  key and indexes build, longer the more rows the table holds (purge old
+  jobs first on a very large one).
+- **`queue.retention` (#1850).** Opt-in deletion of finished jobs on the
+  Postgres and SQLite queues, next to `reaper`: `completed_days`,
+  `cancelled_days`, `failed_days` (each optional; a status left out is kept)
+  and `interval_seconds` (default 3600). Age counts from when the job
+  finished (`updated_at`); rows go in batches of 1000, and queued and
+  processing jobs are never touched. Off unless set.
+- `initialize_database` adds the `attempts` and `unique_key` columns to an
+  existing queue table on Postgres and SQLite.
+- **`testing-core`**: the request, mailer and database test helpers without
+  the HTML selector assertions (`testing-html`). `testing` is both.
+  Generated apps use `testing-core`, which saves recompiling about 60 crates
+  on the first `cargo test`.
+- **`app::serve_router`**, the body of the default `Hooks::serve`, for an
+  app that overrides `serve` and still wants the stock server.
+
+### Build
+
+- **Generated apps compile only their own database driver.** `loco new`
+  lists loco-rs's default features without `db-postgres` for a SQLite app
+  and without `db-sqlite` for a Postgres app, and the template emits only
+  the matching sea-orm driver. Connecting to a `postgres://` URL without
+  `db-postgres` fails at boot with a message naming the feature.
+- Generated apps build dependencies without debug info, which halves
+  `target/` while keeping debug info for app crates.
+- Gone from generated apps: rstest, insta `redactions` and `yaml`, and
+  sea-orm-cli.
+- The generator templating that came from rrgen lives in loco-gen on Tera 2,
+  so apps no longer build two Tera stacks.
+- Gone from the graph: tokio-cron-scheduler, croner, and the chrono-tz and
+  num-derive they brought.
+- Gone from the graph: jsonwebtoken and the RSA, P-256/P-384 and ed25519
+  code it compiled.
+- argon2 compiles only with `auth`.
+- Gone from the graph: cargo-lock and its second toml stack. `loco doctor`
+  reads `Cargo.lock` line by line.
+- OpenDAL compiles only with the storage features that use it.
+- lettre compiles only with `mailer`.
+- byte-unit is gone; `body_limit` and the `number_to_human_size` filter parse
+  and format sizes in Loco.
+- moka is gone from the graph.
+- The default `Hooks::serve` and `logger::init` compile once in Loco rather
+  than in every app crate; the app binary generates half the code it did.
+
+### Fixed
+
+- **Fallback page hint.** The default 404 page told you to look for a
+  `fallback:` setting that generated configs do not contain; it now shows
+  `server.middlewares.fallback.enable: false`. (#1852)
+- **A `fallback.file` page answered 200.** The `fallback` middleware served
+  its file through `ServeFile`, which reports 200 for a file it finds, so an
+  unmatched route set to `assets/static/404.html` answered 200 and the
+  `code` setting did nothing. It now answers with `code` (404 unless set).
+  If you pointed `fallback.file` at an SPA's `index.html` and relied on the
+  200, set `code: 200`, or use the `static` middleware's `fallback`, which
+  is the documented way to serve an SPA.
+- **A new Postgres app with a Postgres queue pointed the queue at a database
+  that did not exist.** `queue.uri` in the generated development and test
+  config defaulted to `loco_development` / `loco_test`; it now uses the app
+  name, like `database.uri`.
+- **Generated Postgres apps get 5 connections in development and test.** A
+  one-connection pool stalled any code that held a transaction while another
+  query or a job needed a connection. SQLite keeps 1.
+- **The scheduler stops on SIGTERM.**
+- **Overwriting an in-memory cache key kept its old expiry.** A plain
+  `insert` over a key set with `insert_with_expiry` now keeps it for good.
+- **S3, Azure and GCS requests failed** with "default HTTP transport is not
+  installed". OpenDAL 0.58 moved its HTTP client behind features; the
+  `storage_*` features now enable it. (@mccormickt)
+- **`generate model` and `generate scaffold` without `sea-orm-cli`** applied
+  the migration and then failed before writing the entity, so a rerun added
+  a second migration for the same table. They check for the CLI first and
+  write nothing if it is missing. (@tomersein)
+- **Redis enqueue timed out after an idle spell.** The producer connection
+  kept redis's 1s connect and 500ms response defaults, so a slow reconnect
+  failed a request that had already committed. It now has explicit
+  timeouts, like the worker's. (@mikosco4real)
+- **Job dumps keep arbitrary-precision numbers.** (@wheregmis)
+
+## 1.2.0 - 2026-09-22
+
+Ships a Loco skill so coding agents write idiomatic Loco without guessing,
+adds presigned storage URLs, row-level multi-tenancy, Tera components and
+Postgres-only builds, and fixes a long list of defects in the app `loco new`
+generates — including a server-side app that returned 404 at `/`.
+
+**Upgrading:** nothing to do for most apps. Two behaviour changes are listed
+below; neither needs an edit unless you were relying on the old behaviour.
+
+### Breaking
+
+- **`perform_later_with_priority` now returns an error when no queue provider
+  is configured.** It previously logged and handed back a fabricated job id,
+  so an app with a misconfigured queue was told every enqueue had succeeded.
+  It now returns `Error::QueueProviderMissing`. (#1821, @mccormickt)
+
+- **`ExprTrait` is no longer re-exported from the prelude.** It is
+  `impl<T> ExprTrait for T where T: Into<Expr>`, and primitives are
+  `Into<Expr>`, so it reached every value in every file that globs the
+  prelude: `n.max(1)` stopped compiling, and `n.eq(&3)` kept compiling while
+  returning an `Expr` instead of a `bool`. Import it explicitly if you need
+  it.
+
+### Added
+
+- **Presigned storage URLs.** `ctx.storage.presign_get(path, ttl)` and
+  `presign_put(path, ttl, PresignPutOptions)` hand a client a time-limited URL
+  that talks to S3, Azure Blob or GCS directly, so large uploads and downloads
+  skip the app. Drivers that cannot presign return an error; on
+  `ReplicatedStrategy` presigning is primary-only. (#1827, @robertazzopardi)
+
+- **Row-level multi-tenancy**, behind the opt-in `multi-tenancy` feature.
+  `TenantEntity` names an entity's tenant column, `.in_tenant(id)` scopes
+  selects and bulk updates/deletes, and `set_tenant` assigns the key on new
+  records and refuses to overwrite a different one. Scoping is explicit at the
+  call site; a query without `.in_tenant` is unscoped. (#1824, @shuvroroy)
+
+- **`TeraView::render_component`** renders a single Tera 2 component by name,
+  autoescaped like `render`. Plus a guide to converting Tera 1 templates to
+  Tera 2 with an AI assistant, covering the places it gets subtly wrong.
+  (#1822, @schungx)
+
+- **Postgres-only builds.** SQLite support is now its own `db-sqlite` feature,
+  on by default. Apps that set `default-features = false` and leave it out
+  skip `libsqlite3-sys` and its C toolchain entirely. (#1828, @robertazzopardi)
+
+- **A Loco skill for coding agents.** `skills/loco/` carries the framework's
+  doctrine, a generated API index covering `loco-rs` and Sea-ORM, and ten
+  task recipes. `loco new` writes it into every generated app under
+  `.claude/skills/loco/`, matched to that app's crate version, and it is
+  served at <https://loco.rs/skills/loco/>. `cargo xtask agent-skill --check`
+  keeps the derived outputs from drifting out of step with the source.
+
+- **Batch job enqueueing.** `perform_all_later(&ctx, args_list)` and
+  `perform_all_later_with_priority` enqueue many jobs in a single round trip,
+  atomically, on all three backends. Fanning out with a loop of
+  `perform_later` cost N round trips and could leave the queue half-populated
+  when one of them failed. (#1821, @mccormickt)
+
+- **`cargo loco task user:delete`** in generated apps, beside `user:create`.
+  Takes a pid, prints the user it matched, and confirms before deleting;
+  `force:true` skips the prompt for scripted use. (#1708, @floscodes)
+
+### Fixed
+
+- **A Redis worker could stop draining its queue while the process stayed
+  up.** `redis` 1.x changed its default connect timeout from none to one
+  second and its response timeout to 500ms, so on a small instance booting
+  against a managed Redis the worker failed to connect and exited; a dropped
+  connection mid-run also ended it. Workers now use explicit timeouts, retry
+  with backoff, and reconnect on a dead socket. (#1831, @mikosco4real)
+
+- **A server-side app returned 404 at `/`.** `assets/views/home/hello.html`
+  shipped with a test that rendered it and no route that served it, so the
+  first URL anyone opened was a 404. Generated apps now ship
+  `controllers/page.rs` and a request test that exercises the route rather
+  than the template.
+
+- **Nine defects in the generated SPA.** No sign-up page — the SaaS starter
+  ships JWT auth as its headline feature and told users to
+  `curl POST /api/auth/register`. A Vite dev proxy hardcoded to port 5150
+  while the backend reads `PORT` from config, so overriding the port sent
+  every `/api` call somewhere else. A dead-end `Home.tsx`. Booleans rendering
+  as blank cells in both list and detail views. List and detail disagreeing
+  on which column holds the title, producing links with no text. And
+  `vite build` never typechecking, because esbuild strips types without
+  checking them — it is now `tsc -b && vite build`.
+
+- **Scaffolded controller actions were all routed as `GET`.** `create` was
+  reachable by `GET`, `delete` by `GET`. Actions are now wired to the verb
+  their name implies, and the generated tests call them that way.
+
+- **TypeScript bindings were written for apps with no frontend.**
+  `#[ts(export)]` is a side effect of `cargo test`, not an annotation, so
+  running the suite in an `--assets none` app conjured a
+  `frontend/src/bindings/` tree out of nothing.
+
+- **The generated model test asserted nothing.** It booted the app, seeded,
+  and returned. It now queries the entity, which fails when the migration and
+  the entity disagree — a renamed column, a type that does not round-trip, a
+  migration that never ran.
+
+- **The generated Dockerfile pinned a Rust older than the crate's MSRV**, so
+  `cargo loco generate deployment docker && docker build` failed on a freshly
+  generated app.
+
+- **The prelude withheld Sea-ORM query traits every app needs.** It carried
+  `QueryFilter` but not `QueryOrder`, so `.filter()` compiled and
+  `.order_by_desc()` on the next line did not — reported as a missing method
+  rather than a missing trait. Loco had been working around this in its own
+  generated scaffold.
+
+- **The prelude's `Pager` re-export was not gated behind `with-db`**, so
+  every DB-less app failed to compile `loco-rs` itself.
+
+### Docs
+
+- "The Tour" rewritten against what the generator actually emits today.
+  (#1829, @Data5tream)
+- Indonesian README. (#1823)
+- A copy-paste agent prompt for upgrading 1.0 → 1.1.
+- The Japanese README could not reach the English or Spanish translations.
+
+### Internal
+
+- CI pinned its toolchain instead of floating on `stable`, which meant new
+  pedantic and nursery lints turned master red on a calendar rather than on a
+  change. `style` also gated seven other jobs, so a lint error in an
+  unrelated file reported build, test, msrv and examples as SKIPPED — two
+  contributors spent two weeks looking at a red X that was ours. A weekly
+  `lint:future` job now runs the same lints on `stable` and `beta` so the
+  next set arrives as a scheduled failure instead of on someone's PR.
+
+## 1.1.0 - 2026-08-15
+
+Moves the template engine to Tera 2, makes configuration files valid YAML,
+opens up the storage API, and adds an AWS Lambda deployment target.
+
+**Upgrading:** for most apps this is a one-line change — bump
+`fluent-templates` from `0.13` to `0.15` in `Cargo.toml`. That crate supplies
+the `t()` i18n function in generated apps and pinned Tera 1; 0.15 moved to
+Tera 2. Verified by generating an app and compiling it with no other edit.
+
+Beyond that, only apps that register **their own** Tera filters or functions
+need work (see the breaking note below), and only templates using
+`{% macro %}`/`{% import %}`, `v.0` array access, or relying on undefined
+variables rendering empty need editing — Tera 2 replaced macros with
+components, requires `v[0]`, and errors on undefined variables.
+
+That last one applies to **mailer** templates as well as views: they render
+through the same Tera 2 instance, so a mail template referencing an optional
+field that is sometimes absent now fails at send time where Tera 1 rendered
+an empty string. Add `| default(value="")` to those references.
+
+### Breaking
+
+- **Scaffolded `list` endpoints changed their JSON contract**, and now use the
+  framework's own pagination instead of a second, parallel one. The scaffold
+  had its own `ListParams`, its own paginator arithmetic, and an envelope with
+  no `total_pages` — while `query::PaginationQuery` + `query::paginate` already
+  existed and carried it. The generated handler is now four lines over
+  `query::paginate`, and `Page<T>` (`src/dtos/common.rs`) is built by
+  `Page::from_query`.
+
+  On the wire: `per_page` → `page_size`, `total` → `total_items`, and
+  `total_pages` is added — the metadata field names are `PagerMeta`'s, so an
+  app has one pagination vocabulary whichever envelope a handler returns. The
+  query parameter is likewise `page_size`. Existing apps keep the code they
+  already generated; regenerating, or updating by hand, is a rename plus one
+  new field. The typed frontend's `bindings/Page.ts` regenerates from `ts-rs`.
+
+- **`QueueProvider` gains a required `retry_failed` method.** Custom queue
+  provider implementations must implement it; all three built-in drivers do.
+  (`Queue::retry_failed` is the inherent forwarding method on the handle and
+  requires nothing of anyone.)
+
+- **Storage `StoreDriver` / `StorageStrategy` gain required `list` and `stat`
+  methods** (and `StorageStrategy` also requires `exists`). Custom driver and
+  strategy implementations must implement them. Built-in drivers/strategies
+  already do. The `Storage` facade exposes matching `exists` / `list` / `stat`
+  (and `*_with_policy`) APIs alongside the existing upload/download/delete
+  surface. Under `ReplicatedStrategy` in mirror mode, `exists` and `list` treat
+  a miss (`false` / `[]`) the way the other reads treat an error and fall back
+  to secondaries; backup mode stays primary-only.
+  ([#1805](https://github.com/loco-rs/loco/pull/1805))
+
+- **The template engine is now Tera 2.** `tera::Tera` appears in Loco's public
+  API (`PostProcessFn`, `HotReloadingTeraEngine::engine`, `TeraView::tera`,
+  `Error::Tera`, `register_filters`), so custom filters and functions must move
+  to Tera 2 signatures: filters now take `(Arg, Kwargs, &State)` over Tera's own
+  `Value` rather than `(&Value, &HashMap)` over `serde_json::Value`.
+
+  Loco absorbs the rest. Tera 2 dropped `get_env` — which every Loco config
+  depends on — so Loco registers its own with Tera 1 semantics. View loading
+  moved to `tera::load_from_glob`, which yields the same template names Tera 1
+  produced, so existing `render("home/hello.html")` calls are unaffected.
+
+- **Newly generated apps require their production secrets to be set.** The
+  generated `config/production.yaml` takes no defaults for secrets or
+  addresses, so a missing one stops the app at startup with the variable's
+  name rather than falling back to a development value. Always required:
+  `DATABASE_URL`, `JWT_SECRET`, `HOST`. Required too, when the app was
+  generated with the corresponding component: `REDIS_URL` / `QUEUE_URL` for a
+  Redis or database-backed queue, and `MAILER_HOST` / `MAILER_USER` /
+  `MAILER_PASSWORD` for a mailer. Existing apps are unaffected — their config
+  files are their own. See *Fixed* below.
+
+- `doctor::Resource` is now `#[non_exhaustive]` and has gained a
+  `ProductionSafety` variant. The variant is **first**, and `Resource` is the
+  key type of the `BTreeMap` the doctor report is built from, so its derived
+  `Ord` sets the report's display order — production safety now leads, and
+  every other variant shifts by one. Code comparing or sorting `Resource`
+  values sees the new order.
+
+- **The three built-in number filters take Tera 2 signatures.**
+  `views::tera_builtins::filters::number::{number_with_delimiter,
+  number_to_human_size, number_to_percentage}` are `(value, Kwargs, &State)`
+  rather than `(value, &HashMap)`. They are `pub`, so calling them directly —
+  rather than through a template — needs updating. Templates are unaffected.
+
+- **`auth.jwt.location` is parsed strictly.** Its `Deserialize` is hand-written
+  rather than `#[serde(untagged)]`, so it accepts exactly the documented shapes
+  — a map, or a list of maps — and reports a real error for anything else
+  instead of a generic "did not match any variant". Config that happened to
+  parse through untagged fallback will now be rejected with a message naming
+  the problem. The serialized form is unchanged.
+
+- `bgworker::pg::get_jobs` returned `Result<Vec<Job>, sqlx::Error>` where the
+  SQLite driver's returned `loco_rs::Result`. It now returns `loco_rs::Result`
+  too. Callers using `?` in a Loco context are unaffected; code matching on
+  `sqlx::Error` needs updating.
+
+- `loco_gen::AppInfo` gains a `working_dir` field, so post-generation checks
+  read the tree that was generated into rather than the process's current
+  directory. Callers using `new_generator()` should pass `".".into()`.
+
+- `loco_gen::Component::Scaffold` and `::Controller` gain a required `auth:
+  bool` field, backing the new `--no-auth` / `--auth` flags. Code constructing
+  these variants directly — rather than going through the CLI — must supply it.
+
+- `loco_gen::DeploymentKind` and the CLI's `DeploymentKind` both gain a
+  `Lambda` variant. Neither is `#[non_exhaustive]`, so an exhaustive `match`
+  over either stops compiling until the arm is added.
+
+- **`post_process` now runs before templates are loaded**, in both the
+  on-disk and embedded view engines. A `build_with_post_process` closure can
+  no longer inspect loaded templates — it registers into an empty engine — and
+  anything a template calls must be registered by that closure, or template
+  loading fails. This is what lets a custom filter be visible to the templates
+  that use it; previously registration happened too late.
+
+### Added
+
+- **`--no-auth` on `generate scaffold`, `--auth` on `generate controller`.**
+  Scaffolded routes take an `auth::JWT` extractor on all five handlers, which
+  is the right default but had no opt-out and nothing said so — the first
+  `curl` against a fresh scaffold answered 401 with no explanation, and the
+  tutorial's own examples were among the casualties. The scaffold now prints
+  which flavor it generated, and `--no-auth` emits public routes. A generated
+  controller has no model to protect and stays public by default; `--auth` is
+  its opt-in mirror, and it adjusts the generated request test to assert the
+  route rejects anonymous callers rather than expecting 200.
+
+  `cargo loco generate` now runs a best-effort `cargo fmt` afterwards, the way
+  `loco new` already did. A Tera template cannot know where rustfmt would break
+  a line — with the auth argument gone, three handler signatures fit on one —
+  and a generated app runs `cargo fmt --check` in its own CI, so non-canonical
+  output would have failed a user's build on code they did not write.
+- **`cargo loco jobs retry`** moves failed jobs back to `queued` — with
+  `--id <ID>` for one, or bare for all of them. No queue driver has automatic
+  retry or backoff, so a failed job used to be terminal: `requeue`, the verb
+  that sounds like the recourse, only rescues jobs a crashed worker stranded in
+  `processing` and cannot touch a failed one. `run_at` is reset so a job that
+  failed on a future-dated schedule runs now rather than when that time
+  arrives. On the Redis provider a retried job is queued to `default`: the
+  queue a job was submitted to is not recorded once it fails. The command says
+  so when it retries anything, but operators running multiple named queues
+  should know before they need it.
+- The `loco` CLI now declares `rust-version = "1.94"`, matching the framework.
+  `cargo install loco` on an older toolchain refuses up front with the required
+  version instead of failing partway through a build.
+- `QueueConfig::dangerously_flush()` is now public, for tests and tooling that
+  need to empty a queue outright.
+- **AWS Lambda deployment generator** — `cargo loco generate deployment lambda`
+  writes a `src/bin/lambda.rs` entrypoint, adds `lambda_http`, and writes a
+  `[package.metadata.lambda]` block so `cargo lambda build` and
+  `cargo lambda deploy` need no flags. Loco's router is a `tower::Service` and
+  so is the Lambda runtime, so the app runs unchanged; deployment is delegated
+  to `cargo-lambda` rather than embedding an AWS SDK. HTTP only — workers and
+  the scheduler do not fit Lambda's model.
+  ([#1699](https://github.com/loco-rs/loco/issues/1699))
+
+- **`AppContext::into_builder`** — the escape hatch `Hooks::after_context` was
+  missing. `AppContext` is `#[non_exhaustive]`, so `AppContext { storage, ..ctx }`
+  (the idiom the storage how-to showed) does not compile outside `loco-rs`, and
+  rebuilding from `AppContext::builder` silently drops the mailer, queue
+  provider, cache and shared store that boot had already attached.
+  `ctx.into_builder().storage(..).build()` replaces one component and keeps the
+  rest.
+- **`loco_rs::schema::rename_column`**, alongside `add_column`/`remove_column`.
+- **`PageResponse` is now `Serialize`/`Deserialize`.** The pagination how-to
+  showed `format::json(res)` returning one straight from a handler, and printed
+  the JSON body it produces; that could not compile, because the struct derived
+  only `Debug`. The documented body is now pinned by a test.
+
+### Security
+
+- **`opendal` 0.57 → 0.58.1**, which moves `quick-xml` from `^0.39.3` to
+  `^0.41.0` in the S3, Azure and GCS service crates. `quick-xml` below 0.41.0
+  carries RUSTSEC-2026-0194 (quadratic time checking a start tag for duplicate
+  attribute names) and RUSTSEC-2026-0195 (unbounded namespace-declaration
+  allocation); both are denial of service, and both are `patched = [">= 0.41.0"]`.
+
+  This reaches only apps that enable a cloud storage feature — `storage_aws_s3`,
+  `storage_azure`, `storage_gcp`, all off by default — and the XML being parsed
+  is the storage backend's own responses, so exploiting it means controlling
+  what that endpoint returns. Narrow, but real if you point Loco at an
+  S3-compatible endpoint you do not run.
+
+  **This fix ships in 1.1.0, not in 1.0.x.** The 1.0.0 section below described
+  the bump as if it had shipped there; it had not — 1.0.0 and 1.0.1 both went
+  out pinning `opendal = "0.57"`. That text has been corrected. If you enabled a
+  cloud storage feature on 1.0.0 or 1.0.1, upgrading to 1.1.0 is the fix.
+
+### Fixed
+
+- **On the SQLite queue driver, clearing the queue stopped it handing out jobs
+  — permanently and silently.** `dequeue` claimed an advisory lock by updating
+  a row in a second table, `sqlt_loco_queue_lock`, while `clear` deleted every
+  row in that table. With the row gone the lock could never be acquired, so
+  `dequeue` returned "no jobs" forever, with the jobs sitting right there. Any
+  app configured with `queue.dangerously_flush: true` hit this on every boot —
+  `converge` runs `setup` and then `clear` — so its workers never ran a single
+  job. The existing test asserted the row count was zero afterwards, locking
+  the bug in.
+
+  The lock table is gone entirely. It was a hand-rolled stand-in for `BEGIN
+  IMMEDIATE`, which is how SQLite itself takes the write lock before the
+  `SELECT` that picks a job — a plain `BEGIN` defers it until the first write
+  and leaves the read unprotected, which is the race the table existed to
+  close. `initialize_database` drops `sqlt_loco_queue_lock` if it is still
+  there, so upgrading needs no action. The mutual-exclusion guarantee is now
+  covered by a test that runs concurrent dequeues and fails without the fix.
+
+- **`examples/reference_spa` did not build for anyone but its author.** Its
+  manifest pinned `loco-rs` to an absolute path on the maintainer's machine
+  (`path = "/Users/…/loco"`) — the shape `LOCO_DEV_MODE_PATH` generates — so
+  every other checkout failed with `failed to load manifest for dependency
+  loco-rs`. It is `path = "../.."` now, and CI runs both examples' test suites,
+  which is what caught it.
+
+- **snipdoc overwrote the translated READMEs.** Each translation carries the
+  same `<snip>` regions as `README.md`, so every injection run replaced the
+  translated tagline, install comment and `loco new` transcript with the English
+  source — and CI's `snipdoc check` then failed whenever a translator put their
+  version back. The Spanish and Vietnamese READMEs had already lost theirs.
+  `snipdoc-config.yml` now excludes the translated filenames from the walk, so
+  only the canonical `README.md` is injected, and the two translations are
+  restored to what their translators wrote.
+
+- **On the Redis queue driver, a job vanished from every operator tool the
+  moment it stopped being runnable.** `get_jobs` enumerated jobs by walking the
+  queue and processing keys, but `complete_job` and `fail_job` both remove the
+  id from the processing set and add it to no queue — so `jobs dump --status
+  failed`, `jobs purge`, `clear_by_status` and `clear_jobs_older_than` all
+  silently reported nothing for completed and failed jobs. It now enumerates the
+  `job:*` keys, which are the record of a job's existence, and consults the
+  processing sets only to tell a job a worker is holding from one still queued.
+  The existing test could not catch this: it asserted inside
+  `for job in &failed_jobs`, which passes on an empty list — and the list was
+  always empty.
+- **Test snapshots no longer break west of UTC.** `get_cleanup_date`'s
+  timestamp rule ended in `\+\d{2}:\d{2}`, matching only a *positive* UTC
+  offset. It is the only rule that consumes the offset, so on a machine west of
+  UTC the timestamp fell through to the offset-less rules, which stop at the
+  seconds — redacting to `DATE-03:00` instead of `DATE` and failing every
+  snapshot carrying a timestamp. A freshly generated app therefore had a red
+  test suite out of the box for everyone west of UTC, and had since 0.14.
+  CI never caught it because GitHub runners are UTC.
+  ([#1802](https://github.com/loco-rs/loco/pull/1802))
+- **Every npm advisory in `website/` and the reference SPA is cleared**, and the
+  `loco new` frontend template no longer pins `vite`/`@vitejs/plugin-react` to
+  a floating `"latest"`. Its `react-router` floor moves to `^8.3.0`, below which
+  a generated app resolves a version with an RSC-mode CSRF bypass.
+- **Config templating is now YAML-safe** (`<%= ... %>` instead of `{{ ... }}`).
+  `{` is a YAML flow-mapping indicator, so `port: {{ get_env(...) }}` was never
+  valid YAML at rest — it only parsed because Loco's template pass rewrote the
+  file first. Any tool reading the file *as YAML* (prettier, yaml-language-server,
+  format-on-save) restructured it into `{ { ... } }` and broke startup.
+  `<` is not a YAML indicator, so the new form is an ordinary string scalar:
+  config files are valid YAML before rendering and survive formatting untouched.
+  Three tag forms are supported — `<%= expr %>`, `<% stmt %>`, `<%# text %>`.
+  **Not a breaking change:** legacy `{{ }}` still renders, with a deprecation
+  warning. ([#1727](https://github.com/loco-rs/loco/issues/1727))
+- **Environment variables in generated configs are no longer baked in at scaffold
+  time.** Because the generator and the runtime shared the same `{{ }}` delimiters,
+  several lookups in a newly generated app were evaluated by `loco new` and frozen
+  into the file — so `PORT`, `BINDING`, `LOG_LEVEL`, `DB_LOGGING` and `MAILER_HOST`
+  silently had no effect at runtime. Only the handful of lookups that were manually
+  `{% raw %}`-escaped survived. The two layers now use distinct delimiters, so every
+  lookup reaches runtime as intended (and the `{% raw %}` escaping is gone from the
+  templates).
+
+- **Generated apps pinned a `loco-rs` that could not read their own config.**
+  `LOCO_VERSION` — the version requirement written into every generated
+  `Cargo.toml` — still said `1.0`, so a fresh app resolved the newest published
+  1.0.x, which renders the new `<%= ... %>` config delimiters literally and then
+  fails to parse them: the app compiled and died at boot. The floor now tracks
+  the release, enforced by a test.
+
+  The reason it went stale is its own bug: `cargo xtask bump` maintains that
+  constant, but its search pattern was pinned to the literal `"0.13"` and a
+  pattern that matched nothing was a printed note rather than an error. Every
+  release since 0.14 reported success while leaving the floor untouched. A
+  no-match is now a failure, and each of the four version sites the tool
+  rewrites is covered by a test that it still matches.
+
+- **`config/production.yaml` was generated as a 0-byte file** — copied verbatim
+  instead of rendered, since the CLI generator rewrite — and the generated
+  `.gitignore` excluded it, so even a correct one would never have reached a
+  server. Production is now a real template: backtraces off, `json` logs,
+  `0.0.0.0` binding rather than loopback (unreachable from outside a container),
+  and a connection pool that isn't the development default of one. The ignore
+  rule is gone; secrets live in the environment, so the file is infrastructure
+  and belongs in the repository. `local.yaml` stays ignored.
+
+- **`doctor --production` checked the wrong environment and ran fewer checks.**
+  The flag never selected an environment — it filtered checks while the config
+  under test stayed whatever was ambient, and the default environment is
+  `development`. On a server without `LOCO_ENV` set it reported a clean bill of
+  health for the development database and never opened the production config.
+  It is now a deprecated alias for `--environment production`, and production
+  additionally checks settings that are harmless in development and not live: a
+  loopback binding, `dangerously_truncate`/`dangerously_recreate`, a queue that
+  flushes on startup, backtraces left on.
+
+- **A generated migration that could not be registered reported success.**
+  Through rrgen 0.5, a `before:` injection whose anchor line was absent was not
+  an error — it rewrote the file unchanged and still printed `injected: …`. A
+  `migration/src/lib.rs` without the `inject-above` comment therefore accepted
+  the `mod` declaration and silently dropped the `Box::new(..)` registration:
+  the migration compiled, never ran, so the table was never created, `db
+  entities` correctly wrote nothing, and the first insert 500'd at runtime.
+
+  Fixed at the source in **rrgen 0.6**, which Loco now requires: an injection
+  that cannot find its anchor fails, naming the file, the pattern and the
+  content it could not place, and the failed generation writes nothing at all —
+  so restoring the anchor and re-running does the whole job. This covers every
+  injecting generator, not just migrations: controllers, scaffolds, tasks and
+  the frontend route table all inject the same way.
+
+  Loco additionally fails generation if any migration in `migration/src/` is
+  unregistered. That catches what an injection cannot see: a registration that
+  went missing on an earlier run or by hand.
+
+- **Generated apps are now booted, not just compiled, by the test suite.** The
+  wizard matrix starts each generated app and requires `/_ping` and `/_health`
+  to answer 200, in `development` and again in `production` — the environment
+  nothing exercised. The three fixes above all shipped in states that a full
+  green suite could not see, because nothing in the repository ever ran the
+  artifact a user receives.
+
+- **`loco-gen` no longer depends on Tera.** The dependency was unused; `rrgen`
+  carries its own Tera 1, which coexists with Tera 2 without API contact.
+- **`loco new --assets serverside --embedded-assets` produced an app that did
+  not compile.** The embedded view engine was missing the
+  `build_with_post_process` constructor that the generated view-engine
+  initializer calls, so the two engines were not interchangeable. Both now
+  expose the same constructors, and the wizard test matrix builds this
+  combination end to end instead of only asserting on wizard settings.
+- **Generated server-side apps now test their own view rendering.** A new
+  `tests/views/` case renders the shipped Tera template through the real view
+  engine, including the i18n `t()` function, so view-engine regressions surface
+  in an app's own test suite rather than at boot.
+- **Scaffolding a second resource broke the SPA build.** Every resource's pages
+  are named `List`/`New`/`Show`/`Edit`, and the route injection imported them
+  bare — so the second `generate scaffold` in an app injected a duplicate
+  binding for all four names into `frontend/src/routes.tsx`. Imports are now
+  aliased per resource (`List as PostsList`). Existing `routes.tsx` entries are
+  your code and are untouched; new scaffolds emit the aliased form.
+- **A custom foreign-key column name never reached the scaffold.**
+  `user:references:admin_id` names the FK column explicitly and the migration
+  honours it, but the DTO and controller derived `user_id` regardless and
+  referenced a column the entity does not have.
+- **`code:string!^` failed to parse.** Only one of the two flag suffixes was
+  stripped, leaving `string!` as the type name and reporting an unknown base
+  type the user never wrote. Both flags now parse in any order and in either
+  position (`decimal_len!^:8:24` and `decimal_len:8:24^!` are the same column).
+  `^` already implies non-null, so the combination is redundant — but it should
+  not have been an error.
+- **`Pager` could not deserialize its own output.** A serialize-only rename
+  emitted `{"results": .., "pagination": ..}` while the deserializer looked for
+  `info`, so the derived `Deserialize` — public API — failed with
+  `missing field \`info\``. No wire format changed.
+- **The legacy config-delimiter deprecation warning was unreachable.** It was a
+  `tracing::warn!` emitted during `load_config`, which runs before
+  `logger::init`, so no subscriber existed to receive it. It now goes to stderr,
+  where config-time diagnostics belong.
+- **The generated config shows how to move the JWT out of the header.**
+  `auth.jwt.location` (cookie or query parameter) had no example in a generated
+  app.
+- **`auth.jwt.location` reports what is actually wrong with it.** The setting
+  was an `#[serde(untagged)]` enum, so a misspelled `from: cookie`, a `Cookie`
+  with no `name`, and a bare scalar all produced the identical `data did not
+  match any variant of untagged enum JWTLocationConfig`. The inner error now
+  propagates — `unknown variant \`cookie\`, expected one of \`Bearer\`,
+  \`Query\`, \`Cookie\``. The accepted YAML and the serialized form are
+  unchanged.
+- **`generate migration Rename<Old>To<New>On<Table>` now generates a real
+  migration** instead of a `todo!()` stub announced as ready to run. Adds
+  `loco_rs::schema::rename_column`. When a name genuinely can't be inferred the
+  stub remains — silently succeeding would record it as applied — but the
+  generator now says it is unimplemented, that `db migrate` will panic, and
+  which names it does understand.
+- **The starter's tests no longer snapshot whole models.** Adding one column to
+  `users` broke five generated tests at once, because they pinned an entire
+  `users::Model` `Debug` dump. They snapshot the fields under test now, and
+  assert the rest directly.
+- **The generated `development.yaml` names a mail catcher and the `PORT`
+  override.** The dev mailer targets `localhost:1025` with no `stub`, so mail
+  failed unless something was listening and nothing said what; and every app
+  defaults to port 5150, so a second one collides.
+- **A missing database is documented as the one-way door it is.** `--db none`
+  turns off `with-db`, and no generator reverses it; there is now a how-to with
+  the exact procedure, and the clientside React/`ts-rs` mode — previously
+  undocumented in full — has a guide of its own.
 
 
-##  Unreleased
-- `loco_rs::agui`: jobs from background workers, with richer inputs and request control. `worker::execute_job::<T>` is `run_job` driven on the calling task whatever `agui.execution` says (a worker no longer waits on a job it would have to pick up itself), with a timeout that cancels the run, and runs on exactly the `ctx` given (a tenant's key or model). `provider::content_parts(text, parts)` builds a user message from any OpenAI-compatible content parts (images, or a PDF as a `file` part), forwarded as written. `Agent::response_schema_text` sends a response schema as written, so its properties keep their order (a `Value` sorts them; models write fields in schema order); `Provider::set_response_format_text` backs it. `Agent::extra_body` adds top-level request fields (`temperature`, OpenRouter `plugins`) via `Provider::set_extra_body`, never over the fields the runtime sets. `provider::StubReplies` in `ctx.shared_store` gives a stub-provider run of a named agent a canned answer (`service::provider_for_agent`), and the stub now streams a reply that concatenates back to exactly what it was given (it used to drop the space between chunks).
-- `loco_rs::agui`: **subagents are runs.** `Agent::subagents()` names the registered agents an agent may delegate to; each is offered to the model as a tool taking one brief, and runs as a run of its own (`delegate::TaskSubagent`) — fresh conversation in the parent's scope, its own task record and transcript, inline or on the worker queue — returning only its final answer. New nullable `agent_runs.parent_run_id` (**existing apps need the column**), `AgentTask::parent`, `task::children`, `RunArgs::{parent_run_id, depth}` (`RunArgs` and `RunAgentInput` are now `Default`). Depth is capped at `delegate::MAX_DEPTH`; cancelling a parent cancels its delegates; a failed delegate is an error.
-- `loco_rs::agui`: jobs with typed results. `worker::run_job::<T>` runs an agent headlessly and parses its answer; `task::wait` blocks until a run settles on any node; `AgentTask::output::<T>()` parses a settled result (plain JSON, fenced, or within prose).
-- `loco_rs::agui`: permission rules. `PermissionRules` (deny → ask → allow, name or `prefix*` patterns, `or_else` fallback) is a `ToolAuthorizer`; `ToolDecision::AllowUnprompted` runs a write tool without the approval gate; `ToolAuthorizer::hides` (default: nothing) keeps a tool from being offered to the model — a tool denied by exact name is hidden.
-- `loco_rs::agui`: **an interrupt can only be answered by the run's starter.** `dispatch_run` refuses a resume from another principal with `403 not_your_run`, leaving the run paused. Override `Agent::may_answer` to widen it. A run with no starter subject can be answered by anyone who can reach it, as before.
-- `loco_rs::agui::a2a`: **tool calls are no longer reported to A2A callers by default**; opt in with `A2aOptions::show_tool_activity()`.
-- `loco_rs::agui`: **the run stream is no longer stored event by event.** The multi-node hub is now `hub::SharedRunHub` (`agui.hub.kind: cable`; `postgres` and `redis` are accepted as older names): live events travel over the app's `cable`, whatever its backend, and the run's task record carries a compacted snapshot (`hub::Replay`, new nullable `agent_runs.snapshot`) saved about once a second and at each tool call and settle. A late, reconnecting or lagging subscriber is sent a `CUSTOM` event named `stream_reset` (`hub::STREAM_RESET`) followed by the snapshot, which **replaces** its picture of the run — clients must handle it. Removed: `DbRunHub`, the `agent_events` table and its entity, and `hub_redis::RedisRunHub` with `RedisHubConfig` (both superseded: one hub, backend chosen by `cable:`). `HubConfig` is now `InMem | Cable`.
-- `loco_rs::cable`: the Redis backend reconnects. A subscription whose connection drops resubscribes (it used to go silent for good), and publishing uses a connection manager.
-- `loco_rs::agui`: add a Redis run hub (`agui::hub_redis::RedisRunHub`), selected by `agui.hub.kind: redis` with a `uri` (or the URL of a Redis `cable:`). Each run's event stream is a Redis Stream — sequence numbers from `INCR`, subscribers on a blocking `XREAD`, cancel as a watched key — so streaming a run does no database writes or reads; the database keeps the task record and messages. Streams expire an hour after their last event. Publishers and subscribers reconnect after a dropped connection and resume from their sequence. **`kind: redis` previously selected the database hub**; it still does when no Redis URL is configured, so existing configs behave as before. `HubConfig::Redis` now carries a `RedisHubConfig { uri }`. `run_hub` also returns an `Arc<dyn RunHub>` found in `ctx.shared_store`, so an app can supply its own.
-- Redis over TLS: the `redis` dependency now enables `tokio-rustls-comp` (so `rediss://` URLs connect, verified against the system CA certificates) and `connection-manager`, and `redis_tls::ensure_crypto_provider` installs a rustls crypto backend before the Redis cable, the Redis worker queue or the Redis run hub first connect. Without it the first `rediss://` connection panicked when the process had no backend selected.
-- `loco_rs::agui::a2a`: a task's "started" push notification could be skipped (or arrive after the final one) for a very fast run; the final notification now waits for it.
-- `loco_rs::agui`: the DB-backed run hub can use the app's `cable` for live delivery: opt in with the new hub kind `agui.hub.kind: cable` (`postgres` / `redis` are unchanged and keep polling; `DbRunHub::with_cable`). Each event, cancel and finish is announced on `agui:run:{run_id}`; subscribers wait for announcements instead of polling the event log every 250 ms, and the node running a run hears a cancel immediately instead of within a second. The log remains the source of truth: subscriptions replay from it and fall back to it on a missed or out-of-order announcement (and every 2 s regardless). It is opt-in because delivery is only as prompt as the cable — immediate on `Redis`, one `polling_interval_ms` on the polled `Postgres` / `Sqlite` cables.
-- `loco_rs::agui::a2a`: fix a stream that could repeat a fast run's answer. The task snapshot that opens a stream could already contain the run's own text; a run's text now appears in a snapshot only once the same record shows the run settled, and a run that has settled by the time its stream opens is delivered as that one task.
-- `loco_rs::agui`: fix a spurious `409 run_in_progress` from `dispatch_run` when a run is started the moment the conversation's previous run settles (e.g. answering an approval immediately). The claim of the conversation's active-run slot now retries against the slot's current holder instead of failing when the settled run released it in between.
-- `loco_rs::agui::a2a`: push notifications are now sent by the run's own lifecycle, on the node executing it (`a2a::push::notify`, called from `worker::execute`), instead of by a2a-rs's request handler in the process that received the message. Webhooks therefore fire for worker-executed and headless runs and do not depend on the web node staying up. A webhook is told when a task starts (status update) and when it settles (the task, with its answer and artifacts); a task's configurations are deleted once it is terminal.
-- `loco_rs::agui::a2a` (new `a2a` feature): serve `agui` agents over the [A2A protocol](https://a2a-protocol.org) v1.0 and call remote A2A agents, built on the [a2a-rs](https://github.com/a2aproject/a2a-rs) crates (`a2a-lf`, `a2a-server-lf`, `a2a-client-lf`). `a2a::router(ctx, registry, A2aOptions)` mounts, per agent, a public agent card (`/.well-known/agent-card.json`) and the JSON-RPC and HTTP+JSON bindings: `SendMessage`, `SendStreamingMessage`, `GetTask`, `ListTasks` (cursor-paged, newest status first), `CancelTask`, `SubscribeToTask` and the push-notification config operations. An A2A message starts an ordinary run through `dispatch_run`, so tasks are inline- or worker-executed, single-executor, durable and cancellable; task state is read from the task record, so it is correct on every node, and `SubscribeToTask` follows the run hub rather than the serving process. Callers authenticate with the app's bearer JWT (required by default) and are confined to their tenant by the mounted `ScopeResolver`. `a2a::A2aSubagent` makes a remote A2A agent a `Subagent`. Adds `Agent::skills()` (advertised on the card) and an `agent_push_configs` table. Limits are listed in `docs/processing/agents.md`.
-- `loco_rs::agui`: a task now keeps one identity across the runs that make it up. A run that answers an interrupt inherits the `task_id` of the run it continues (new `agent_runs.task_id`; the first run's id), `agent_runs.status_at` records when the state last changed, `messages.run_id` and `artifacts.task_id` record what produced them (`DbStore::with_run`, `DbArtifactStore::with_task`), and `TaskState` gains `Rejected` for a run refused before it started. A run id is spent once its run settles: `dispatch_run` refuses to start a run under it (`409 run_already_settled`) instead of resetting the settled task. A requested cancel now always wins: a run that finishes while its cancel is pending ends `canceled`. **Existing apps need the new nullable columns** (see `docs/processing/agents.md`).
-- Give this crate's own test builds a `jsonwebtoken` crypto backend (dev-dependency feature `aws_lc_rs`); `auth::jwt` tests were panicking for want of one.
-- `loco_rs::agui`: make runs safe with several instances. **A conversation runs one thing at a time:** `worker::dispatch_run` (and so `POST conversations/{pid}/run`) now refuses with `409 Conflict` (`run_in_progress`) while the conversation has a live run, taking the `active_run_id` slot with a compare-and-swap; a finishing run only clears the slot if it still holds it. Previously a second run overwrote the slot, the first to finish cleared it, and both wrote into the same history. **A run is executed once:** `worker::execute` first claims the run's task (`task::claim`, a conditional update) and returns without doing anything if another node holds it or it has settled, so a job delivered twice no longer seeds the message and calls the model twice. The claimant heartbeats (`agent_runs.heartbeat_at`, a new nullable column — include it in the task-record migration); a run silent for `task::LEASE` (60s) counts as abandoned, can be claimed by a retried job, and no longer blocks its conversation. A run cancelled while still queued now settles as `canceled` without executing.
-- `loco_rs::agui`: add a task record for every run. Each run dispatched through `worker::dispatch_run` (the HTTP `POST /run`, `start_run`, or an app's own caller) now has an `agui::task::AgentTask` on its `agent_runs` row: agent, conversation, tenancy scope, a typed `TaskState` (`submitted` / `working` / `input_required` / `completed` / `failed` / `canceled`), and the result text, pending interrupt, or error it settled with. The record is projected from the run's events by a new `task::TaskSink`, so it is maintained under both hub backends and both execution modes. Read it with `task::get` / `task::list` or the new `GET conversations/{pid}/tasks` and `GET conversations/{pid}/tasks/{run_id}` routes — a headless `start_run` can now be polled for its outcome. **Existing apps need a migration** adding nullable `agent_id`, `scope`, `subject`, `result`, `error`, `interrupt`, `resumed_by` and `finished_at` columns to `agent_runs` (see `docs/processing/agents.md`); the generated agent migration includes them.
-- `loco_rs::agui`: the run loop's event type is now the protocol-neutral `agui::AgentEvent` (in `agui::event`), which also implements `Deserialize` so a logged event can be decoded back (`HubEvent::to_event`). Its JSON form is unchanged — it is the AG-UI event shape — and `AguiEvent` remains as an alias, so existing code compiles as before.
-- `loco_rs::agui`: fixes to `hub::DbRunHub`. Sequence numbers are seeded from the event log instead of restarting at 1 whenever a node (re)starts a run, so a retried worker job no longer logs duplicate `seq` values (the generated migration now also makes `agent_events (run_id, seq)` unique). Publishing an event is one insert rather than an insert, a select and an update. `cancel` is a conditional update, so it can no longer flip an already-finished run back to `cancelling`; a cancelled run now ends as `cancelled` instead of staying `cancelling`, which left its subscribers polling forever. A subscriber's polling task also stops when its client disconnects, and a stream ends when the run pauses for input.
-- `loco_rs::agui`: `worker::execute` now reports a failure that happens before the run loop starts (unknown conversation or agent, system prompt error) as a `RUN_ERROR` event, finishes the hub, and clears the conversation's active run. Previously such a run was left `running` with its stream open.
-- Add an opt-in `otel` feature that wires metrics through OpenTelemetry: an `SdkMeterProvider` backed by an `opentelemetry-prometheus` pull exporter, a `tracing-opentelemetry` `MetricsLayer` (so `tracing` metric events like `info!(monotonic_counter.foo = 1)` are recorded), and rendering of the Prometheus registry on the existing `/_metrics` endpoint. Includes an OpenTelemetry-instrumented HTTP middleware (`metrics::otel::HttpMetrics` + `track`) that records to native instruments. Off by default — the dependency-free `metrics::http` / `metrics::runtime` helpers remain for builds without the feature. Integration lives in `loco_rs::metrics::otel` (deps: `opentelemetry` 0.32, `opentelemetry_sdk` 0.32, `opentelemetry-prometheus` 0.32, `tracing-opentelemetry` 0.33, `prometheus` 0.14).
-- Add a `/_metrics` monitoring endpoint (registered by default) that returns metrics in the Prometheus text exposition format. The core endpoint stays dependency-free and emits only always-available server metrics (`loco_build_info`, `loco_routes_total`, `loco_uptime_seconds`, `loco_start_time_seconds`). Applications expose their own metrics by overriding the new `Hooks::metrics` hook (returns a Prometheus-formatted `String`, evaluated per scrape). Rendering lives in `loco_rs::metrics`.
-- Add two dependency-free metric helper libraries under `loco_rs::metrics` that plug into the `Hooks::metrics` hook — no extra crates or build flags: `metrics::http` (an Axum middleware collecting HTTP request counts, a latency histogram, and an in-flight gauge, labeled by method / matched route / status; install via `HttpMetrics::install` + `from_fn_with_state(.., http::track)`, render via `http::render`) and `metrics::runtime` (Tokio runtime metrics — `loco_runtime_workers`, `loco_runtime_alive_tasks`, `loco_runtime_global_queue_depth` — from the stable `RuntimeMetrics` subset). For richer metrics, render `axum-prometheus` / `tokio-metrics` output into the same hook (the latter's full set needs `RUSTFLAGS="--cfg tokio_unstable"`).
-- Add a `/_server` monitoring endpoint (registered by default alongside `/_ping`, `/_health`, `/_readiness`) that returns a JSON manifest describing the running server: application name/version, environment, registered routes, and build-time metadata (`loco-rs` version, `rustc` version, build profile, target triple) captured by the build script. Applications can add custom fields by overriding the new `Hooks::server_info_extras` hook (returns a `serde_json::Value`, defaults to `null`). The manifest type lives in `loco_rs::server_info`.
-- `loco_rs::agui`: fix `store::DbStore::load_history` replaying the current turn's in-progress assistant row. `run_turn` inserts the assistant message (status `"streaming"`) *before* loading history, so that still-empty placeholder was being fed back to the provider as a spurious empty assistant turn. History now skips in-progress `"streaming"` rows that carry no `parts` and no `content`, while keeping interrupt-finalized `"streaming"` rows (which hold the `tool_use` `parts` that `resume` replays).
-- `loco_rs::agui`: add a `scope::contains(column, subset)` helper that builds a Postgres JSONB-containment (`@>`) condition, so a `ScopeResolver` can override the default exact-match `filter` to make richly-scoped conversations (e.g. `{organization_id, project_id}`) visible to coarser queries (an org-wide rail passing just `{organization_id}`) without hand-rolling raw SQL. `DbMemoryStore` visibility now uses the same containment on Postgres, so a memory stamped with a richer scope is retrievable from a coarser tenant context too (other backends keep exact equality). The generated agent migration also builds GIN indexes on the `conversations.scope` and `memories.scope` JSONB columns under Postgres so scoped reads stay index-backed.
-- `loco_rs::agui`: move the agent runtime's DB-backed plumbing out of the generator and into the framework. The `ConversationStore` (`store::DbStore`), the multi-node run hub (`hub::DbRunHub` + `run_hub`), the config-driven provider / system-prompt factories (`service`), and the HTTP router (`controller::routes`) are now library code over framework-owned entities (`agui::entities`), behind the `with-db` feature. `cargo loco generate agent <name>` now scaffolds only the migration, the per-agent modules (prompt / tools / hooks), the registry, and a one-line controller mount — the previously generated `src/agents/runtime.rs` and `src/agents/store.rs` are gone.
-- `loco_rs::agui`: add durable, background-worker-driven runs. New `agui.execution` config (`inline` | `worker`): `worker` enqueues each run as a `agui::worker::RunAgentJob` on the background-worker queue so it survives a web-process restart and can be retried, while a web node still streams it through the DB-backed run hub. Defaults to `inline` (unchanged behavior). Requires `workers.mode: BackgroundQueue` and a DB-backed `agui.hub`; falls back to inline otherwise. Docs at `docs/processing/agents.md`.
-- `loco_rs::agui`: add `start_run` for headless agent runs — kick off an agent from a task, the scheduler, or another worker (e.g. generate a report asynchronously) with no HTTP request or client attached. It opens a conversation, seeds the prompt, and dispatches inline or onto the durable worker queue per `agui.execution`, returning the conversation/run ids. The trigger message is now seeded by the shared executor (`worker::dispatch_run` / `execute`), so the HTTP `POST /run` path and `start_run` behave identically.
-- Add `loco_rs::cable` — realtime pub/sub for WebSocket / SSE channels (Loco's equivalent of Solid Cable). New `Cable` handle on `AppContext`, `Channel` trait + `ChannelRegistry`, Axum WS / SSE bridges (`cable::transport`), `Hooks::register_channels` (default no-op), and a `cargo loco generate channel <name>` template. Five backends behind feature flags (all in `default` except InMem which is always-on): `cable_pg`, `cable_sqlt`, `cable_redis`, `cable_pgmq`, plus the always-on InMem `tokio::sync::broadcast` provider. New `cable: Option<CableConfig>` section on `Config`. Docs at `docs/processing/cable.md`.
-- `BackgroundWorker::perform_later` and `Queue::enqueue` now return `Result<Option<String>>` so callers can correlate the scheduled work (e.g. for status polling). The id format depends on the `WorkerMode`: `BackgroundQueue` returns the queue provider's ULID (queryable via `Queue::get_jobs`); `ForegroundBlocking` returns a fresh ULID after the work has run; `BackgroundAsync` returns the spawned `tokio::task::Id` as a string (useful for tracing / local debugging — the id is real, not a synthetic ULID). Callers using `?` to discard the return value are unaffected.
-- Fix `cargo fmt` error in `loco-new` ([#1669](https://github.com/loco-rs/loco/pull/1669))
-- Fix UUID pattern in form field generation ([#1665](https://github.com/loco-rs/loco/pull/1665))
-- Add tests for auth extractor ([#1671](https://github.com/loco-rs/loco/pull/1671))
-- Fix Clippy warnings for Rust 1.92 ([#1705](https://github.com/loco-rs/loco/pull/1705))
-- Add email headers support to mailer ([#1700](https://github.com/loco-rs/loco/pull/1700))
-- Wrap `TeraView` in `Arc` to reduce runtime memory usage ([#1703](https://github.com/loco-rs/loco/pull/1703))
-- Allow overriding a secure header ([#1659](https://github.com/loco-rs/loco/pull/1659))
-- Add “create user” task ([#1670](https://github.com/loco-rs/loco/pull/1670))
-- Add `UuidUniqWithDefault` and `UuidWithDefault` types ([#1642](https://github.com/loco-rs/loco/pull/1642))
-- Refactor users model to reuse `find_by_api_key` in `Authenticable` ([#1706](https://github.com/loco-rs/loco/pull/1706))
-- Split error detail generic parameters ([#1709](https://github.com/loco-rs/loco/pull/1709))
-- Update `loco-new` for new Rhai version ([#1704](https://github.com/loco-rs/loco/pull/1704))
+## 1.0.1 - 2026-07-31
+
+A documentation and CLI-ergonomics patch. No behavior changes to the framework
+runtime.
+
+### Fixed
+
+- **`generate scaffold`/`controller` no longer error on the old `--api` flag.**
+  The 1.0 adaptive-generator rebuild removed the `--api`/`--html`/`--htmx`
+  (and `-k/--kind`) flags — scaffold now auto-detects headless vs. clientside
+  from `frontend/`, and controllers are always JSON API controllers — but the
+  docs (including the *Your first app* tutorial) still showed `--api`, so
+  copy-pasting them failed with `error: unexpected argument '--api' found`. The
+  generators now accept the old flags for compatibility: `--api` is a no-op
+  (it's the headless default) and `--html`/`--htmx` return a clear message
+  pointing at the React SPA frontend that replaced server-rendered views.
+  ([#1790](https://github.com/loco-rs/loco/issues/1790))
+- **Docs resync.** Removed every reference to the removed scaffold/controller
+  kind flags and the deleted `ScaffoldKind` enum / `mappings.json` across the
+  tutorials, how-to guides, and CLI/generators reference; corrected the
+  field-type reference to describe `loco-gen/src/column.rs` (including that
+  `array:int` is now a 64-bit `BigInt` array, consistent with the scalar
+  `int` → `i64` change).
+
+
+## 1.0.0 - 2026-07-25
+
+1.0.0 is the first stable Loco release — a single, intentionally-breaking
+milestone. Its headline is the move to **Sea-ORM 2.0**, alongside first-class
+LLM/agent support, priority queues, a broad dependency modernization, and a deep
+hardening pass across the queue, storage, config, error, remote-IP, and
+middleware subsystems. Follow the step-by-step
+[0.16 → 1.0 upgrade guide](https://loco.rs/docs/extras/upgrades/).
 
 ### Breaking Changes
-In file `src/initializers/view_engine.rs`, modify the code lines in `after_routes`:
 
-Before
+- **Sea-ORM 2.0 + sqlx 0.9.** Bump `sea-orm`/`sea-orm-migration` to **`2.0`**
+  (app + `migration` crate), direct `sqlx` to `0.9`, update the Sea-ORM CLI, and
+  regenerate entities. Raw-`Statement` calls gain a `_raw` suffix; runtime SQL
+  strings need `AssertSqlSafe`. MSRV is **1.94** (sea-orm 2.0.0 declares it).
+  (Adopted from the SeaQL fork and
+  [#1698](https://github.com/loco-rs/loco/pull/1698).)
+- **Generated primary/foreign keys are now 64-bit (BIGINT / `i64`).** Also the
+  `int`/`unsigned` field types generate 64-bit columns. Only affects newly
+  generated code; existing tables are untouched.
+- **Priority queues — Redis backend change.** The Redis worker moved from Lists
+  to Sorted Sets (ZSET) to support priority; **drain existing Redis queues before
+  upgrading**. Postgres/SQLite auto-migrate a `priority` column (no action).
+  ([#1693](https://github.com/loco-rs/loco/pull/1693))
+- **`Worker::perform_later()` returns the job ID** (`Result<String>`), and
+  `Queue::enqueue()` returns `Result<Option<String>>`. Existing
+  `perform_later(...).await?;` keeps working. ([#1624](https://github.com/loco-rs/loco/pull/1624), fixes [#1623](https://github.com/loco-rs/loco/issues/1623))
+- **`PageResponse<T>` exposes `meta: PagerMeta`** instead of flat
+  `total_pages`/`total_items` (also carries `page`/`page_size`). ([#1685](https://github.com/loco-rs/loco/pull/1685), fixes [#1683](https://github.com/loco-rs/loco/issues/1683))
+- **View engine:** use `engines::TeraView::build_with_post_process(...)` instead
+  of `TeraView::build()?.post_process(...)` in `after_routes`.
+- **Dependency majors:** `thiserror` 1→2, `tower` 0.4→0.5, `heck`→0.5,
+  `byte-unit` 4→5, `ipnetwork` 0.20→0.21, `strum`→0.27, `redis` 0.31→1,
+  `bb8-redis`→0.26, `opendal` 0.54→0.57; `serde_yaml`→`serde_yaml_ng`.
+  Transitive for most apps.
 
-```rust
-async fn after_routes(&self, router: AxumRouter, _ctx: &AppContext) -> Result<AxumRouter> {
-                :
-    engines::TeraView::build()?.post_process(move |tera| {
-                :
-```
+  *(Correction, made while preparing 1.1.0: this entry previously read
+  `opendal` 0.54→0.58.1 and credited this release with escaping
+  RUSTSEC-2026-0194/0195. That was wrong — the note was edited into this
+  section after the fact, while 1.0.0 and 1.0.1 both shipped `opendal = "0.57"`.
+  The advisories are addressed in 1.1.0; see its Security section.)*
+- Removed the dead `loco-cli` crate (superseded by `loco-new`, the published
+  `loco` binary).
+- **`ExtraDbInitializer` removed; use `MultiDbInitializer`.** The
+  single-extra-connection initializer (`initializers.extra_db`, which layered a
+  bare `Extension<DatabaseConnection>`) is gone. Use `MultiDbInitializer` with a
+  one-entry `initializers.multi_db` map instead, and extract the connection with
+  `Extension<MultiDb>` + `multi_db.get("<name>")`. This collapses two
+  near-identical initializers into one named-connections abstraction.
+- **`AppContext` is now `#[non_exhaustive]`.** Construct it with
+  `AppContext::builder(environment, db, config)` (or `builder(environment,
+  config)` without the `with-db` feature) followed by optional
+  `.queue_provider(..)`/`.mailer(..)`/`.storage(..)`/`.cache(..)`/`.shared_store(..)`
+  and `.build()`. Direct struct-literal construction and exhaustive pattern
+  matches on `AppContext` from outside the crate no longer compile; field
+  access (`ctx.db`, `ctx.config`, `State`/`FromRef` extraction) is unchanged.
+  This makes future context fields non-breaking to add.
+- **Storage `MirrorStrategy` and `BackupStrategy` merged into `ReplicatedStrategy`.**
+  The two strategies were the same primary-plus-secondaries replication engine;
+  they are now one `storage::strategies::replicated::ReplicatedStrategy` with a
+  single `FailurePolicy` enum. Migrate: `MirrorStrategy::new(p, s, MirrorAll)` →
+  `ReplicatedStrategy::mirror(p, s, FailurePolicy::FailIfAny)`;
+  `BackupStrategy::new(p, s, BackupAll)` → `ReplicatedStrategy::backup(p, s,
+  FailurePolicy::FailIfAny)`. Old `FailureMode` maps: `AllowMirrorFailure`/
+  `AllowBackupFailure` → `AllowAll`, `AtLeastOneFailure` → `AllowSingleFailure`,
+  `CountFailure(n)` → `FailAtFailures(n)`. Secondary writes for the former
+  backup strategy now run concurrently (previously sequential); the collected
+  errors and failure decision are unchanged.
+- **Local storage driver no longer defaults its root to `/`.**
+  `storage::drivers::local::new()` previously rooted the filesystem store at
+  `/`, so any key — including one derived from user input — resolved against the
+  whole disk (e.g. downloading key `etc/passwd` read `/etc/passwd`). It now roots
+  at the current working directory. Apps that relied on absolute-path keys should
+  switch to `local::new_with_prefix("/your/root")` to opt back into an explicit
+  absolute root.
+- **Background queue reworked into a `QueueProvider` adapter interface.** The
+  `bgworker::Queue` enum (`Postgres`/`Sqlite`/`Redis`/`None`) is now a newtype
+  over `Arc<dyn QueueProvider>`, so backends are pluggable (implement
+  `QueueProvider` and wrap with `Queue::from_provider`). All existing methods
+  (`enqueue`, `register`, `run`, `ping`, `cancel_jobs`, `clear_by_status`,
+  `requeue`, …) keep the same signatures and behavior. Only two source-level
+  changes affect callers: construct a no-op queue with `Queue::empty()` instead
+  of `Queue::None`, and code that pattern-matched the enum variants (e.g.
+  `Queue::Postgres(pool, ..)` to reach the raw pool) no longer compiles — use the
+  provider methods instead.
+- **Fallback middleware defaults to `404`.** When the built-in fallback is
+  enabled without an explicit `code`, it now returns `404 Not Found` (matching
+  its docs and the bundled not-found page) instead of `200 OK`. Apps that relied
+  on the enabled fallback returning `200` must set `code: 200` explicitly. The
+  file-based fallback is unaffected (`ServeFile` reports its own status).
+- **`{env}.local.yaml` now deep-merges over `{env}.yaml`.** Previously the first
+  existing file won and the other was ignored, so a `.local.yaml` had to restate
+  the whole config. Both files are now layered with local precedence: mappings
+  merge recursively; scalars and sequences in local replace the base value
+  (sequences are not concatenated). Base keys now persist unless explicitly
+  overridden.
+- **More accurate HTTP status codes for errors.** `IntoResponse for Error`
+  previously collapsed ~28 of 35 variants to `500`. `Model(EntityNotFound)` now
+  returns `404`, `Model(EntityAlreadyExists)` returns `409`, model validation
+  and form-body rejections return `4xx` (matching JSON rejections) instead of
+  `500`. Genuinely-internal errors still return a generic `500`. Handlers that
+  asserted on the old `500`s will observe the corrected codes.
+- **`JWT::algorithm()` restricted to the HMAC family.** It now takes a new
+  `loco_rs::auth::jwt::JWTAlgorithm` enum (`HS256`/`HS384`/`HS512`) instead of
+  `jsonwebtoken::Algorithm`. Asymmetric algorithms — which could never work with
+  Loco's shared base64 secret and silently produced broken tokens — are no longer
+  representable.
+- **`remote_ip` middleware rebuilt on `axum-client-ip`; `trusted_proxies`
+  removed.** Previously this middleware walked `X-Forwarded-For` right-to-left,
+  skipping any address in a configurable `trusted_proxies` CIDR list (or a
+  built-in RFC-1918 + loopback list), so it could see through a chain of one or
+  more trusted proxies. It now trusts exactly **one** configured source
+  (`source: ClientIpSource`, default `RightmostXForwardedFor`) and does **no**
+  CIDR filtering — for the default it takes the last comma-separated value of the
+  last `X-Forwarded-For` header verbatim, private or not. Single reverse-proxy
+  deployments are unaffected. **Multi-hop topologies (CDN → LB → ingress) must
+  now configure their innermost hop to set the client IP (e.g. nginx
+  `set_real_ip_from`/`real_ip_recursive`), or point `source` at a provider header
+  (`CfConnectingIp`, `CloudFrontViewerAddress`, `XRealIp`, `ConnectInfo`, …).**
+  Note: an old config's `trusted_proxies:` key is silently ignored (unknown
+  field), so review `remote_ip` before upgrading — this is a silent
+  security-relevant behavior change, not a load error. The `RemoteIP` extractor
+  and its `Display` output are unchanged.
+- **`auth_jwt` feature renamed to `auth`.** Update `features = ["auth_jwt"]` → `["auth"]`
+  (it gates JWT auth and the `ApiToken` extractor, as before).
+- **Background-queue features collapsed.** `bg_pg`/`bg_sqlt` → `worker`
+  (Postgres+SQLite; free once `sqlx` is compiled), `bg_redis` → `worker_redis`
+  (adds `dep:redis`). `default` now has `worker` (not Redis). A Redis queue needs
+  `worker_redis`; the queue backend is selected at runtime by `queue.kind`.
+- **The `integration_test` feature is removed.** It had no `#[cfg]` reference
+  anywhere in the tree, so enabling it never did anything — but it was a
+  declared feature of released 0.16.x, so `features = ["integration_test"]` in
+  a dependent's `Cargo.toml` now fails to resolve. Delete the entry.
+- **Mailer `Template::new(dir)` now returns `Result`** (call `Template::new(dir)?`).
+  Email templates render through a full Tera instance so they support inheritance
+  and shared templates. Standard usage via `Mailer::mail_template` is unchanged.
+  ([#1694](https://github.com/loco-rs/loco/pull/1694))
+- **`Vars::cli_arg` returns `Result<&str>`** (was `Result<&String>`). Callers that
+  relied on `&String` (e.g. `.clone()` into a `String`) should use `.to_owned()`.
+  ([#1732](https://github.com/loco-rs/loco/pull/1732))
 
-After (use `build_with_post_process` instead of `post_process`)
+### Added
 
-```rust
-async fn after_routes(&self, router: AxumRouter, _ctx: &AppContext) -> Result<AxumRouter> {
-                :
-    engines::TeraView::build_with_post_process(move |tera| {
-                :
-}
-```
+- **First-class LLM / agent support.** Root `AGENTS.md` teaches agents to build
+  Loco apps; `llms.txt` / `llms-full.txt` are served from the site
+  (llmstxt.org). Every `loco new` app ships an app-level `AGENTS.md`.
+- **Priority queues** with `Worker::perform_later_with_priority(...)`; mailer
+  jobs default to priority `100`. ([#1693](https://github.com/loco-rs/loco/pull/1693))
+- **Mailer implicit TLS (SMTPS / port 465)** via `mailer.smtp.tls`. ([#1774](https://github.com/loco-rs/loco/pull/1774), fixes [#1773](https://github.com/loco-rs/loco/issues/1773))
+- **Run the scheduler without a worker** — `--scheduler` flag +
+  `StartMode::ServerAndScheduler`/`WorkerAndScheduler`. ([#1742](https://github.com/loco-rs/loco/pull/1742), fixes [#1737](https://github.com/loco-rs/loco/issues/1737))
+- Email headers support in the mailer ([#1700](https://github.com/loco-rs/loco/pull/1700)).
+- **Multi-recipient emails.** `Mailer::mail_multi` / `mail_template_multi` and the
+  `MultiEmail` / `MultiArgs` types send one email to multiple To/CC/BCC
+  recipients (processed by a dedicated `MultiMailerWorker`). ([#1764](https://github.com/loco-rs/loco/pull/1764))
+- **Email template inheritance & shared templates.** Mailer templates support
+  Tera `{% extends %}` / `{% block %}` and can share a common layout via
+  `Mailer::mail_template_with_shared` / `Template::new_with_shared`. `loco generate
+  mailer` now scaffolds a `src/mailers/shared/` base layout that the welcome
+  template extends. ([#1694](https://github.com/loco-rs/loco/pull/1694))
+- "Create user" task ([#1670](https://github.com/loco-rs/loco/pull/1670)).
+- `UuidUniqWithDefault` and `UuidWithDefault` types ([#1642](https://github.com/loco-rs/loco/pull/1642)).
+- Allow overriding a secure header ([#1659](https://github.com/loco-rs/loco/pull/1659)).
+- **`Mailer::deliver_now` / `mail_template_now` for synchronous sends.**
+  Complements `Mailer::mail`/`mail_template` (which enqueue via the background
+  worker, like Rails `deliver_later`) with an inline send that bypasses the
+  queue (Rails `deliver_now`).
+- **`MiddlewareStackExt` for surgical middleware-stack edits.** Inside
+  `Hooks::middlewares`, tweak the default stack instead of rebuilding it:
+  `stack.insert_before("cors", ..)`, `.insert_after(..)`, `.replace(..)`, and
+  `.delete("logger")` — matched by middleware name (Rails'
+  `config.middleware.insert_before`/`delete`). Available via the prelude.
+- **Optional JWT extraction.** `JWT` now implements `OptionalFromRequestParts`,
+  so a handler can take `Option<JWT>` to serve authenticated and anonymous
+  callers from one endpoint (`Some` when a valid token is present, `None`
+  otherwise).
+- **Ergonomic verb-explicit route methods.** `Routes` now has `get`/`post`/
+  `put`/`delete`/`patch`/`head`/`options`/`trace` builder methods —
+  `Routes::new().get("/ping", ping)` alongside the existing
+  `.add("/ping", get(ping))`. They record the HTTP verb directly (exact
+  `cargo loco routes` output without relying on the debug-format regex).
+  Purely additive; `add` is unchanged.
+- **Opt-in background-job reaper (visibility timeout).** Each queue backend's
+  config accepts a `reaper: { age_minutes, interval_seconds }` block. When set,
+  the worker periodically requeues jobs stranded in `Processing` (e.g. by a
+  crashed worker) back to `Queued`, instead of requiring a manual
+  `cargo loco jobs requeue`. Disabled by default — existing behavior is unchanged.
+- **TLS to managed Postgres and Redis.** Postgres TLS works via the connection
+  URL (`sslmode=require`, `sslrootcert=...`) with no feature flag, and a new
+  `redis_tls` feature enables `rediss://` for both the queue and cache Redis
+  backends (webpki roots, pure-Rust `ring` provider — no C toolchain). New
+  how-to: "Connect to Postgres and Redis over TLS". ([#1191](https://github.com/loco-rs/loco/issues/1191), [#1341](https://github.com/loco-rs/loco/issues/1341))
+- **Typed, streaming `db::dump::<A>()`** — counterpart to `db::seed::<A>()` that
+  streams rows through their entity `Model` straight to disk (memory bounded to
+  a single row) with full type fidelity. New `Hooks::dump` (default dumps every
+  table; override it to call `db::dump` per entity) backs `cargo loco db seed
+  --dump`. ([#1691](https://github.com/loco-rs/loco/issues/1691))
+- **`logger::init_layer` / `logger::init_env_filter` are now public** building
+  blocks, so an app overriding `Hooks::init_logger` can reuse Loco's formatting
+  and filter policy while adding its own layers (e.g. `tracing-flame`, OTLP).
+  ([#1753](https://github.com/loco-rs/loco/issues/1753))
 
+### Changed
 
+- Wrap `TeraView` in `Arc` to reduce runtime memory usage ([#1703](https://github.com/loco-rs/loco/pull/1703)).
+- Refactor users model to reuse `find_by_api_key` in `Authenticable` ([#1706](https://github.com/loco-rs/loco/pull/1706)).
+- Split error detail generic parameters ([#1709](https://github.com/loco-rs/loco/pull/1709)).
+- Update `loco-new` for the new Rhai version ([#1704](https://github.com/loco-rs/loco/pull/1704)).
+- Replaced hand-rolled `Cargo.lock` parsing with the `cargo-lock` crate; retired
+  `duct_sh`.
+- **`Error` → HTTP-status mapping is now exhaustive.** The `IntoResponse for
+  Error` match dropped its trailing `_ => 500` wildcard: every variant (and every
+  nested `ModelError` variant) is now classified explicitly, so adding a new
+  error variant is a compile error until its status is chosen — it can no longer
+  silently default to `500`. The `Error` enum is also reorganized into
+  client-facing vs internal/infra regions. Behavior is unchanged (all infra
+  errors still map to `500`); no variant was renamed, so existing code is
+  unaffected.
+- **Rust edition 2024.** `loco-rs`, `loco-gen`, `xtask`, and the `loco` new-app
+  generator now compile on edition 2024 (MSRV floor unchanged at 1.94; edition
+  2024 needs ≥ 1.85). Editions are per-crate, so apps depending on Loco need not
+  change. Newly generated apps stay on edition 2021 for now.
+- Deduplicated the Postgres and SQLite background-queue providers: the shared
+  `Job`/`JobRegistry`/`RunOpts` now live in one module behind a `Driver` trait
+  (internal refactor, no behavior or API-path change).
+- In-memory cache now uses `moka::future::Cache` instead of wrapping the
+  synchronous cache behind `#[async_trait]` (removes a sync-behind-async smell;
+  no API change).
+- Cookie token extraction now uses `axum_extra`'s `Cookie::value()` instead of
+  hand-parsing the cookie string (byte-identical behavior).
+- Internal de-duplication pass (no public-API-path or behavior change unless
+  noted): the response helpers in `format` are now single-sourced through
+  `RenderBuilder`; the `JWT`/`JWTWithUser` extractors share one validate/decode
+  helper; the six validate extractors are generated from shared decoder fns +
+  two error-tier macros; the byte-identical `Job` struct is shared across the
+  SQL and Redis queue backends; the twin `cli::main` functions share one
+  `dispatch_common`; and duplicate env-var name constants were removed.
+- `format`'s two response paths were converged onto axum's canonical behavior:
+  `RenderBuilder::json` and `RenderBuilder::redirect_with_header_key` are now
+  infallible with respect to bad input (they return a `500` response, matching
+  `axum::Json` / `axum::response::Redirect`) instead of returning `Err`.
+
+### Fixed
+
+- **`db seed --dump` datetime round-trip on SQLite.** Loco's timestamptz columns
+  default to `CURRENT_TIMESTAMP`, which SQLite stores as space-separated text
+  (`"YYYY-MM-DD HH:MM:SS"`); dumps captured that verbatim and then failed
+  chrono's RFC3339 parse on re-seed (`Json("premature end of input")`). Dumps now
+  normalize such datetimes to RFC3339 (already-RFC3339 text is untouched).
+  ([#1736](https://github.com/loco-rs/loco/issues/1736), [#1691](https://github.com/loco-rs/loco/issues/1691))
+- `cargo fmt` error in `loco-new` ([#1669](https://github.com/loco-rs/loco/pull/1669)).
+- UUID pattern in form field generation ([#1665](https://github.com/loco-rs/loco/pull/1665)).
+- Clippy warnings for recent Rust ([#1705](https://github.com/loco-rs/loco/pull/1705)).
+- Add tests for the auth extractor ([#1671](https://github.com/loco-rs/loco/pull/1671)).
+- **Postgres/SQLite queue backends now behave consistently.** Two divergences
+  between the Postgres and SQLite job backends are fixed: (1) `enqueue` on
+  Postgres previously *swallowed* a tag-serialization error (storing `tags =
+  null`); it now propagates the error like SQLite. (2) `complete_job` without a
+  repeat interval on Postgres stamped `run_at = NOW()` on the completed row while
+  SQLite left it untouched; Postgres now leaves `run_at` as-is, matching SQLite
+  (the interval path still reschedules `run_at` on both). The shared `to_job` row
+  mapper is now single-sourced across both backends.
+- **Storage mirror fan-out no longer stops at the first failing secondary.**
+  `rename`, `copy`, and `upload_stream` checked the failure mode *inside* the
+  secondary loop and returned early on the first failure, silently leaving later
+  mirrors stale (`upload`/`delete` were already correct). All five mutating
+  methods now share one helper that attempts every secondary (concurrently) and
+  applies the failure mode once.
+- **Postgres `BOOLEAN` columns are no longer dropped from `dump_tables`.** The
+  decode probe chain had no `bool` arm, so PG booleans (which don't fall back to
+  the numeric arms like SQLite's integer-backed booleans) were silently omitted.
+- **`Hooks::on_shutdown` now runs in worker-only start modes.** `WorkerOnly` and
+  `WorkerAndScheduler` bypassed `H::serve` (the hook's only caller); the shutdown
+  hook is now invoked on their shutdown path too.
+- **Postgres admin/maintenance URI is derived with the `url` crate.** Building it
+  via `db_uri.replace(db_name, "/postgres")` corrupted the URI when the database
+  name also appeared in the host or credentials.
+- **Foreign-key names are normalized consistently.** `reference_id` received a
+  normalized table name in `create_table` but raw names in
+  `add_reference`/`remove_reference`, so irregular plurals produced mismatched FK
+  column/constraint names between creation and later add/remove.
+- `ViewEngine` extractor now rejects gracefully (HTTP `500`) when the opt-in Tera
+  layer is absent, instead of declaring `Infallible` and then panicking.
+- `cargo loco routes` lists every HTTP verb of a multi-method route (route
+  introspection previously reported only the first).
+- Removed a fossilized 3-second `sleep` on every Redis queue boot (a leaked
+  test-isolation artifact; Postgres/SQLite had no equivalent).
+- Password redaction in test snapshots (`cleanup_user_model`) now targets the
+  quoted value precisely; the previous pattern had a degenerate quantifier that
+  swallowed the field following `password`.
+- Postgres test-database cleanup now completes synchronously (a joined worker
+  thread) instead of a fire-and-forget task, so parallel test runs no longer
+  leak databases; `PostgresTest` also builds its connection strings with the
+  `url` crate rather than a corruption-prone substring replace.
+- `RenderBuilder::template` now threads the builder's chained `status`/`header`/
+  `etag`/`cookies` through to the response; it previously delegated to the free
+  `html()` and silently dropped them.
+- `llms.txt`: two `Core concepts` links pointed at doc pages that don't exist
+  (`the-app/configuration/`, `the-app/testing/`); repointed to the sections that
+  actually document them. A new `cargo xtask llms-check` CI step now verifies the
+  curated LLM docs against the docs tree so these links can't drift silently.
+
+### Removed
+
+- **`Error` enum narrowing.** Removed four low-value/dependency-leaking variants
+  that all mapped to HTTP 500 and were never matched: `Error::EnvVar`,
+  `Error::SemVer`, `Error::TaskJoinError`, and `Error::Hash` (hashing errors now
+  surface as `Error::Message`). `Error` remains `#[non_exhaustive]`, so exhaustive
+  matches already require a wildcard arm and are unaffected.
+- Deleted shipped-but-dead code: the never-compiled
+  `controller/middleware/_archive/content_etag.rs` module and a commented-out
+  block of backtrace-blocklist regexes.
 
 ## v0.16.4 
 - Feat: decouple JWT authentication from database dependency. [https://github.com/loco-rs/loco/pull/1546](https://github.com/loco-rs/loco/pull/1546)

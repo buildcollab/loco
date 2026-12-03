@@ -1,11 +1,14 @@
-use sea_orm::{sea_query::Order, ColumnTrait, Condition, Value};
+use sea_orm::{
+    sea_query::{IntoCondition, Order},
+    ColumnTrait, Condition, Value,
+};
 use serde::{Deserialize, Serialize};
 
 mod date_range;
 
 // pub mod pagination;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ConditionBuilder {
     condition: Condition,
 }
@@ -162,8 +165,8 @@ pub fn date_range<T: ColumnTrait>(col: T) -> date_range::DateRangeBuilder<T> {
 }
 
 impl From<ConditionBuilder> for Condition {
-    fn from(builder: ConditionBuilder) -> Self {
-        builder.condition
+    fn from(cond: ConditionBuilder) -> Self {
+        cond.build()
     }
 }
 
@@ -695,8 +698,8 @@ impl ConditionBuilder {
     }
 
     #[must_use]
-    pub fn build(self) -> Condition {
-        self.condition
+    pub fn build(&self) -> Condition {
+        self.condition.clone().into_condition()
     }
 }
 

@@ -91,25 +91,12 @@ impl SqlitePubSub {
             shutdown: CancellationToken::new(),
         });
 
-        let bg = me.clone();
-        tokio::spawn(async move { bg.run_polling().await });
+        // The polling task holds only a weak handle, so dropping the provider
+        // (or calling `shutdown`) stops it instead of keeping it alive forever.
+        let bg = Arc::downgrade(&me);
+        let token = me.shutdown.clone();
+        tokio::spawn(run_polling(bg, token, me.polling_interval));
         Ok(me)
-    }
-
-    async fn run_polling(self: Arc<Self>) {
-        let mut interval = tokio::time::interval(self.polling_interval);
-        let mut last_gc = std::time::Instant::now();
-        loop {
-            tokio::select! {
-                () = self.shutdown.cancelled() => break,
-                _ = interval.tick() => {}
-            }
-            self.poll_once().await;
-            if last_gc.elapsed() > Duration::from_secs(60) {
-                self.gc().await;
-                last_gc = std::time::Instant::now();
-            }
-        }
     }
 
     async fn poll_once(&self) {
@@ -183,6 +170,36 @@ impl SqlitePubSub {
     }
 }
 
+/// Polls for new messages until `shutdown` fires or the provider is dropped.
+async fn run_polling(
+    provider: std::sync::Weak<SqlitePubSub>,
+    shutdown: CancellationToken,
+    polling_interval: Duration,
+) {
+    let mut interval = tokio::time::interval(polling_interval);
+    let mut last_gc = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            _ = interval.tick() => {}
+        }
+        let Some(provider) = provider.upgrade() else {
+            break;
+        };
+        provider.poll_once().await;
+        if last_gc.elapsed() > Duration::from_secs(60) {
+            provider.gc().await;
+            last_gc = std::time::Instant::now();
+        }
+    }
+}
+
+impl Drop for SqlitePubSub {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
 #[async_trait]
 impl PubSub for SqlitePubSub {
     async fn publish(&self, topic: &str, payload: Bytes) -> Result<()> {
@@ -226,6 +243,12 @@ impl PubSub for SqlitePubSub {
                 sub_id,
             },
         ))
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.cancel();
+        // Dropping the senders ends every live subscription.
+        self.topics.subs.clear();
     }
 }
 

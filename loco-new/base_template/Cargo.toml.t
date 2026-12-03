@@ -32,15 +32,22 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 regex = { version = "1.11" }
 {%- if settings.db %}
 migration = { path = "migration" }
-sea-orm = { version = "2.0.0-rc.19", features = [
+sea-orm = { version = "2.0", features = [
+{%- if settings.db.kind == "sqlite" %}
   "sqlx-sqlite",
+{%- else %}
   "sqlx-postgres",
+{%- endif %}
   "runtime-tokio-rustls",
   "macros",
 ] }
 chrono = { version = "0.4" }
 validator = { version = "0.20" }
 uuid = { version = "1.6", features = ["v4"] }
+# ts-rs derives the TypeScript bindings for the `dtos` (the typed JSON API
+# contract). Present for every db app; the SPA frontend consumes the exports,
+# and a headless app can still emit them for external consumers.
+ts-rs = { version = "12", features = ["chrono-impl", "serde-compat"] }
 {%- endif %}
 
 {%- if settings.mailer %}
@@ -50,7 +57,7 @@ include_dir = { version = "0.7" }
 {%- if settings.asset %}
 {%- if settings.asset.kind == "server" %}
 # view engine i18n
-fluent-templates = { version = "0.13", features = ["tera"] }
+fluent-templates = { version = "0.15", features = ["tera"] }
 unic-langid = { version = "0.9" }
 # /view engine
 {%- endif %}
@@ -70,7 +77,14 @@ required-features = []
 {%- endif %}
 
 [dev-dependencies]
-loco-rs = { workspace = true, features = ["testing"] }
+# `testing-core` leaves out the HTML selector assertions (`assert_css_*`);
+# switch to `testing` to get them, at the cost of a slower first `cargo test`.
+loco-rs = { workspace = true, features = ["testing-core"] }
 serial_test = { version = "3.1.1" }
-rstest = { version = "0.25" }
-insta = { version = "1.34", features = ["redactions", "yaml", "filters"] }
+insta = { version = "1.34", features = ["filters"] }
+
+# Dependencies build without debug info. Your own crates keep it, so
+# breakpoints and backtraces in app code work as before; this roughly halves
+# the size of target/.
+[profile.dev.package."*"]
+debug = false

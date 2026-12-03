@@ -100,6 +100,8 @@ impl Cable {
     /// Backend-specific transport errors propagate from the underlying
     /// provider.
     pub async fn publish(&self, topic: &str, payload: Bytes) -> Result<()> {
+        // buildcollab: cable metrics
+        crate::metrics::cable::record_publish(topic);
         self.0.publish(topic, payload).await
     }
 
@@ -120,6 +122,14 @@ impl Cable {
     /// Backend-specific errors propagate from the underlying provider.
     pub async fn subscribe(&self, topic: &str) -> Result<Subscription> {
         self.0.subscribe(topic).await
+    }
+
+    /// Stop the backend's background tasks and end every open subscription,
+    /// so SSE / WebSocket streams close. Called on shutdown by the default
+    /// [`Hooks::serve`](crate::app::Hooks::serve); an app that overrides
+    /// `serve` should call it itself.
+    pub fn shutdown(&self) {
+        self.0.shutdown();
     }
 
     /// Access the underlying provider as a trait object — useful when

@@ -6,12 +6,21 @@ on:
       - master
     paths:
       - "loco-gen/**"
+      # the anchor invariants read the app trees that ship in this repo
+      - "examples/*/migration/src/lib.rs"
+      - "examples/*/frontend/src/routes.tsx"
+      - "loco-new/base_template/migration/src/lib.rs.t"
+      - "loco-new/base_template/frontend/src/routes.tsx"
   pull_request:
     paths:
       - "loco-gen/**"
+      - "examples/*/migration/src/lib.rs"
+      - "examples/*/frontend/src/routes.tsx"
+      - "loco-new/base_template/migration/src/lib.rs.t"
+      - "loco-new/base_template/frontend/src/routes.tsx"
 
 env:
-  RUST_TOOLCHAIN: "1.95.0"
+  RUST_TOOLCHAIN: "1.98"
   TOOLCHAIN_PROFILE: minimal
 
 defaults:
@@ -27,7 +36,7 @@ jobs:
 
     steps:
       - name: Checkout the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -63,7 +72,7 @@ jobs:
 
     steps:
       - name: Checkout the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}

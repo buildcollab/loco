@@ -1,6 +1,6 @@
 use insta::assert_snapshot;
+use loco_gen::RRgen;
 use loco_gen::{collect_messages, generate, AppInfo, Component};
-use rrgen::RRgen;
 use std::fs;
 
 #[test]
@@ -27,6 +27,7 @@ fn can_generate() {
         component,
         &AppInfo {
             app_name: "tester".to_string(),
+            working_dir: tree_fs.root.clone(),
         },
     )
     .expect("Generation failed");
@@ -65,6 +66,18 @@ fn can_generate() {
                 .join("reset_password")
                 .join("welcome")
                 .join("html.t"),
+        ),
+        (
+            "generate[shared_base_t_file]",
+            mailer_path.join("shared").join("base.t"),
+        ),
+        (
+            "generate[shared_subject_t_file]",
+            mailer_path.join("shared").join("subject.t"),
+        ),
+        (
+            "generate[shared_text_t_file]",
+            mailer_path.join("shared").join("text.t"),
         ),
     ] {
         assert_snapshot!(

@@ -123,6 +123,14 @@ pub trait RunHub: Send + Sync {
     /// # Errors
     /// Backend errors propagate.
     async fn finish(&self, run_id: &str) -> Result<()>;
+
+    /// Stop the hub's background work and end every open subscription stream,
+    /// so SSE responses close and graceful shutdown can finish. Runs
+    /// themselves are not cancelled: a run still in flight is recovered by its
+    /// task record's lease (see [`task::LEASE`](crate::agui::task::LEASE)) or
+    /// retried by the queue. Called by [`agui::shutdown`](crate::agui::shutdown).
+    /// Idempotent; the default does nothing.
+    fn shutdown(&self) {}
 }
 
 /// Forwarding impl so `Arc<dyn RunHub>` is itself a [`RunHub`].
@@ -142,6 +150,9 @@ impl<T: ?Sized + RunHub> RunHub for Arc<T> {
     }
     async fn finish(&self, run_id: &str) -> Result<()> {
         (**self).finish(run_id).await
+    }
+    fn shutdown(&self) {
+        (**self).shutdown();
     }
 }
 
@@ -331,6 +342,12 @@ impl RunHub for InMemoryRunHub {
             inner.runs.lock().expect("run hub mutex").remove(&run_id);
         });
         Ok(())
+    }
+
+    fn shutdown(&self) {
+        // Dropping the runs drops their broadcast senders, which ends every
+        // live subscription stream.
+        self.inner.runs.lock().expect("run hub mutex").clear();
     }
 }
 
@@ -570,6 +587,22 @@ mod db {
         db: DatabaseConnection,
         cable: Option<Cable>,
         producing: Arc<tokio::sync::Mutex<HashMap<String, Producing>>>,
+        /// Cancelled by [`RunHub::shutdown`]: ends the watcher and subscriber
+        /// tasks this hub spawned.
+        shutdown: CancellationToken,
+    }
+
+    /// Drive `task` until it finishes or `shutdown` fires, whichever is first.
+    /// Dropping it on shutdown drops what it owns, so a subscriber's stream
+    /// ends.
+    async fn until_shutdown(
+        shutdown: CancellationToken,
+        task: impl std::future::Future<Output = ()>,
+    ) {
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            () = task => {}
+        }
     }
 
     async fn find_run(db: &DatabaseConnection, run_id: &str) -> Option<agent_runs::Model> {
@@ -617,16 +650,17 @@ mod db {
                 db,
                 cable,
                 producing: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                shutdown: CancellationToken::new(),
             }
         }
 
         /// Tell the other nodes; a failure is logged, never raised — the
         /// snapshot covers a signal that does not arrive.
         async fn signal(&self, run_id: &str, signal: &Signal) {
-            if let Some(cable) = &self.cable {
-                if let Err(err) = cable.publish_json(&topic(run_id), signal).await {
-                    tracing::warn!(target: "loco_rs::agui", error = %err, run_id, "run hub signal failed");
-                }
+            if let Some(cable) = &self.cable
+                && let Err(err) = cable.publish_json(&topic(run_id), signal).await
+            {
+                tracing::warn!(target: "loco_rs::agui", error = %err, run_id, "run hub signal failed");
             }
         }
 
@@ -687,7 +721,8 @@ mod db {
             let db = self.db.clone();
             let rid = run_id.to_string();
             let mut signals = self.listen(run_id).await;
-            tokio::spawn(async move {
+            let shutdown = self.shutdown.clone();
+            tokio::spawn(until_shutdown(shutdown, async move {
                 loop {
                     if token.is_cancelled() {
                         break;
@@ -720,7 +755,7 @@ mod db {
                         break;
                     }
                 }
-            });
+            }));
 
             Ok(RunHandle {
                 run_id: run_id.to_string(),
@@ -785,10 +820,15 @@ mod db {
                     db: self.db.clone(),
                     cable: None,
                     producing: self.producing.clone(),
+                    shutdown: self.shutdown.clone(),
                 };
                 let rid = run_id.to_string();
                 tokio::spawn(async move {
-                    tokio::time::sleep(SNAPSHOT_EVERY).await;
+                    // On shutdown, save now rather than wait out the delay.
+                    tokio::select! {
+                        () = tokio::time::sleep(SNAPSHOT_EVERY) => {}
+                        () = hub.shutdown.cancelled() => {}
+                    }
                     hub.save_now(&rid).await;
                 });
             }
@@ -814,7 +854,8 @@ mod db {
             // Listen before reading the snapshot, so nothing published in
             // between is missed: it is either in the read or in the subscription.
             let mut signals = self.listen(run_id).await;
-            tokio::spawn(async move {
+            let shutdown = self.shutdown.clone();
+            tokio::spawn(until_shutdown(shutdown, async move {
                 // The last sequence number this subscriber has.
                 let mut last = since;
                 // The run started over: what the subscriber has is void, and
@@ -900,7 +941,7 @@ mod db {
                         }
                     }
                 }
-            });
+            }));
             Ok(channel_stream(rx))
         }
 
@@ -923,11 +964,23 @@ mod db {
             self.signal(run_id, &Signal::Ended).await;
             Ok(())
         }
+
+        fn shutdown(&self) {
+            self.shutdown.cancel();
+        }
+    }
+
+    /// Shut down the process-wide hub selected by [`run_hub`], if one was
+    /// created.
+    pub fn shutdown_run_hub() {
+        if let Some(hub) = HUB.get() {
+            hub.shutdown();
+        }
     }
 }
 
 #[cfg(feature = "with-db")]
-pub use db::{run_hub, SharedRunHub};
+pub use db::{run_hub, shutdown_run_hub, SharedRunHub};
 
 /// The cable the agent tests' "nodes" share: loco's Redis cable when
 /// `AGUI_TEST_REDIS_URL` is set, its Postgres cable when the suite runs on
@@ -1256,6 +1309,41 @@ mod tests {
                 .expect("stream ends when the run does");
             got.extend(rest);
             assert_eq!(rendered(&got), "first second");
+        }
+
+        /// An open stream must not outlive shutdown, or it would hold up the
+        /// server's graceful shutdown for as long as its run lasts.
+        #[tokio::test]
+        async fn shutdown_ends_open_subscriptions() {
+            let r = &rid();
+            let db = db_with_run_tables().await;
+            let hub = SharedRunHub::new(db, None);
+            hub.start(r).await.unwrap();
+            hub.publish(r, &text("working")).await.unwrap();
+            let mut stream = hub.subscribe(r, 0).await.unwrap();
+
+            // The run never settles, so only shutdown can end the stream.
+            RunHub::shutdown(&hub);
+
+            let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                while stream.next().await.is_some() {}
+            })
+            .await;
+            assert!(drained.is_ok(), "shutdown must end the open stream");
+        }
+
+        #[tokio::test]
+        async fn in_memory_shutdown_ends_open_subscriptions() {
+            let hub = crate::agui::hub::InMemoryRunHub::default();
+            hub.start("run").await.unwrap();
+            let mut stream = hub.subscribe("run", 0).await.unwrap();
+
+            RunHub::shutdown(&hub);
+
+            let ended = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("shutdown must end the open stream");
+            assert!(ended.is_none());
         }
 
         #[tokio::test]

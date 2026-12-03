@@ -57,6 +57,7 @@ impl App {
                 secret: SECRET.to_string(),
                 expiration: 600,
             }),
+            ..Default::default()
         });
         let opts = opts(A2aOptions::new("https://app.test").scope(Arc::new(OrgScope)));
         let router = router(&ctx, registry.clone(), opts);

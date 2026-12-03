@@ -7,7 +7,7 @@ on:
   pull_request:
 
 env:
-  RUST_TOOLCHAIN: "1.95.0"
+  RUST_TOOLCHAIN: "1.98"
   TOOLCHAIN_PROFILE: minimal
 
 jobs:
@@ -19,12 +19,94 @@ jobs:
 
     steps:
       - name: Checkout the code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # Syntax, not types — a snippet truncated mid-expression or missing a
+      # brace renders perfectly and is wrong. Blocks that are deliberately not
+      # Rust opt out in the fence meta with a reason.
+      - name: Check that every Rust doc example parses
+        run: cargo run -p xtask -- docs-syntax
+      - name: Compile the docs example app (verified-docs spine)
+        run: cargo build --manifest-path examples/demo/Cargo.toml
       - run: cargo install snipdoc --features exec
+        # Verifies that every `<snip id=...>` block across the READMEs and the
+        # docs tree still matches its source in `snipdoc.yml`. `snipdoc check`
+        # exits 1 on drift, so this is a real gate — it was `continue-on-error`
+        # for a while, during which it was reporting drift in `README.es.md`
+        # that nothing acted on.
+        #
+        # `SNIPDOC_SKIP_EXEC_COMMANDS` still skips the handful of snippets whose
+        # source is a shelled-out command (`cargo loco --help`); those need a
+        # built binary, which this job does not produce.
       - run: snipdoc check
-        continue-on-error: true
         env:
           SNIPDOC_SKIP_EXEC_COMMANDS: true
+
+  # The `loco` agent skill has three derived artifacts: the rustdoc-generated
+  # API index, the copy `loco new` ships into every app, and the repo-root
+  # AGENTS.md. All three are committed, so all three can go stale — and a stale
+  # API index is worse than none, because it teaches agents symbols that no
+  # longer exist. This job fails the build when any of them drifts.
+  #
+  # Runs on its own because rustdoc JSON is nightly-only, and the nightly must
+  # be at or above the workspace MSRV or `loco-rs` will not build under it.
+  agent-skill:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Check the agent skill is in sync with the crate
+        run: cargo run -p xtask -- agent-skill --check
+
+  # Builds the deployed site (Astro/Starlight in website/). The `check` job
+  # above verifies the docs source (snipdoc, doc-example syntax); this job
+  # verifies the artifact that actually ships to loco.rs — including the
+  # `prebuild` step that generates llms.txt / llms-full.txt from the same
+  # docs tree.
+  website:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@v7
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          # The site lives in website/; read its packageManager pin, since
+          # there is no root package.json.
+          package_json_file: website/package.json
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: website/pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: website
+      # One command, defined in website/package.json, so `pnpm verify` locally
+      # is exactly what CI runs — there is no second list to keep in sync.
+      # It chains, in order:
+      #   test        vitest over the migration / link-rewrite scripts
+      #   check       `astro check` — type-checks .astro and every
+      #               `astro:content` call against the generated collection
+      #               types. It was never wired up, and by the time it was it
+      #               had 36 errors: `tsconfig.json` listed `.astro` in
+      #               `include`, but TypeScript skips dot-directories when
+      #               expanding a directory into a glob, so the generated
+      #               content types were never loaded and every `getCollection`
+      #               silently resolved to `any`.
+      #   build       the Astro build (fails on broken links); its `prebuild`
+      #               regenerates llms.txt / llms-full.txt
+      #   url-parity  every URL the retired Zola site published still resolves
+      - name: Verify the site
+        run: pnpm verify
+        working-directory: website

@@ -1,44 +1,74 @@
+//! Migration-name inference.
+//!
+//! Inflection convention (workspace-wide): **`cruet` is used only for
+//! pluralization/singularization** (`to_plural`/`to_singular`), and **`heck` is
+//! used for all case conversion** (snake/Pascal/UpperCamel). The two are NOT
+//! interchangeable and must not be "consolidated" onto one crate: their casing
+//! rules differ on acronyms and digits — e.g. `i32`→`i_32`, `f64`→`f_64`,
+//! `HTTPServer`→`Httpserver` under `cruet` vs `i32`/`f64`/`HttpServer` under
+//! `heck` — which would corrupt generated type names and identifiers.
+//!
+//! The one exception is right here: `guess_migration_type` normalizes the raw
+//! migration *command* name with `cruet`'s snake-casing before splitting it into
+//! `create`/`add`/`to`/... keyword parts. This is deliberate and load-bearing —
+//! it is tuned to the tokens this parser matches; do not swap it for `heck`.
 use cruet::{case::snake::to_snake_case, Inflector};
-
-use crate::{Error, Result};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MigrationType {
-    CreateTable { table: String },
-    AddColumns { table: String },
-    RemoveColumns { table: String },
-    AddReference { table: String },
-    CreateJoinTable { table_a: String, table_b: String },
+    CreateTable {
+        table: String,
+    },
+    AddColumns {
+        table: String,
+    },
+    RemoveColumns {
+        table: String,
+    },
+    AddReference {
+        table: String,
+    },
+    RenameColumn {
+        table: String,
+        from: String,
+        to: String,
+    },
+    CreateJoinTable {
+        table_a: String,
+        table_b: String,
+    },
     Empty,
 }
 
-pub enum FieldType {
-    Reference,
-    ReferenceWithCustomField(String),
-    NullableReference,
-    NullableReferenceWithCustomField(String),
-    Type(String),
-    TypeWithParameters(String, Vec<String>),
-}
+/// `rename_<from>_to_<to>_on_<table>`.
+///
+/// Column and table names may themselves contain underscores
+/// (`RenameFirstNameToGivenNameOnUserProfiles`), so the parts cannot be matched
+/// positionally. Anchor on the *last* `on` — the table is always last — and the
+/// first `to` before it.
+fn infer_rename(parts: &[&str]) -> MigrationType {
+    let Some(on_index) = parts.iter().rposition(|&part| part == "on") else {
+        return MigrationType::Empty;
+    };
+    let Some(to_index) = parts[..on_index].iter().position(|&part| part == "to") else {
+        return MigrationType::Empty;
+    };
 
-pub fn parse_field_type(ftype: &str) -> Result<FieldType> {
-    let parts: Vec<&str> = ftype.split(':').collect();
+    let from = &parts[..to_index];
+    let to = &parts[to_index + 1..on_index];
+    let table = &parts[on_index + 1..];
 
-    match parts.as_slice() {
-        ["references?"] => Ok(FieldType::NullableReference),
-        ["references?", f] => Ok(FieldType::NullableReferenceWithCustomField(
-            (*f).to_string(),
-        )),
-        ["references"] => Ok(FieldType::Reference),
-        ["references", f] => Ok(FieldType::ReferenceWithCustomField((*f).to_string())),
-        [t] => Ok(FieldType::Type((*t).to_string())),
-        [t, params @ ..] => Ok(FieldType::TypeWithParameters(
-            (*t).to_string(),
-            params.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        )),
-        [] => Err(Error::Message(format!("cannot parse type: `{ftype}`"))),
+    if from.is_empty() || to.is_empty() || table.is_empty() {
+        return MigrationType::Empty;
+    }
+
+    MigrationType::RenameColumn {
+        table: table.join("_").to_plural(),
+        from: from.join("_"),
+        to: to.join("_"),
     }
 }
+
 pub fn guess_migration_type(migration_name: &str) -> MigrationType {
     let normalized_name = to_snake_case(migration_name);
     let parts: Vec<&str> = normalized_name.split('_').collect();
@@ -56,6 +86,7 @@ pub fn guess_migration_type(migration_name: &str) -> MigrationType {
         ["remove", _column_names @ .., "from", table_name] => MigrationType::RemoveColumns {
             table: table_name.to_plural(),
         },
+        ["rename", rest @ ..] => infer_rename(rest),
         ["create", "join", "table", parts @ ..] => parts
             .iter()
             .position(|&part| part == "and")
@@ -167,6 +198,57 @@ mod tests {
                 table_b: "group_member".to_string()
             }
         );
+    }
+
+    #[test]
+    fn test_infer_rename_column() {
+        assert_eq!(
+            guess_migration_type("RenameTitleToNameOnMovies"),
+            MigrationType::RenameColumn {
+                table: "movies".to_string(),
+                from: "title".to_string(),
+                to: "name".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_infer_rename_column_with_multi_word_names() {
+        // The parts cannot be matched positionally: every one of the three
+        // names here is more than one word long.
+        assert_eq!(
+            guess_migration_type("RenameFirstNameToGivenNameOnUserProfiles"),
+            MigrationType::RenameColumn {
+                table: "user_profiles".to_string(),
+                from: "first_name".to_string(),
+                to: "given_name".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_infer_rename_column_singularizes_nothing_but_pluralizes_the_table() {
+        assert_eq!(
+            guess_migration_type("RenameNameToTitleOnMovie"),
+            MigrationType::RenameColumn {
+                table: "movies".to_string(),
+                from: "name".to_string(),
+                to: "title".to_string(),
+            }
+        );
+    }
+
+    #[rstest::rstest]
+    // no `on <table>`
+    #[case("RenameTitleToName")]
+    // no `to <new name>`
+    #[case("RenameTitleOnMovies")]
+    // nothing between the keywords
+    #[case("RenameToNameOnMovies")]
+    #[case("RenameTitleToOnMovies")]
+    #[case("RenameTitleToNameOn")]
+    fn test_incomplete_rename_falls_back_to_empty(#[case] name: &str) {
+        assert_eq!(guess_migration_type(name), MigrationType::Empty);
     }
 
     #[test]

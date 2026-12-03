@@ -167,7 +167,7 @@ where
 #[cfg(all(test, feature = "agui"))]
 mod tests {
     use super::*;
-    use crate::agui::provider::{StubProvider, ToolKind, ToolSpec};
+    use crate::agui::provider::{StubProvider, ToolSpec};
     use serde_json::{json, Value};
 
     struct NoTools;

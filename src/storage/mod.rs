@@ -2,7 +2,8 @@
 //!
 //! This module defines a generic storage abstraction represented by the
 //! [`Storage`] struct. It provides methods for performing common storage
-//! operations such as upload, download, delete, rename, and copy.
+//! operations such as upload, download, delete, rename, copy, exists, list,
+//! stat, and presigning.
 //!
 //! ## Storage Strategy
 //!
@@ -17,20 +18,29 @@ pub mod stream;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use bytes::Bytes;
 
-use self::{drivers::StoreDriver, stream::BytesStream};
+use self::{
+    drivers::{ListEntry, PresignPutOptions, PresignedRequest, StoreDriver},
+    stream::BytesStream,
+};
 
 #[derive(thiserror::Error, Debug)]
 #[allow(clippy::module_name_repetitions)]
+#[non_exhaustive]
 pub enum StorageError {
     #[error("store not found by the given key: {0}")]
     StoreNotFound(String),
 
+    #[cfg(feature = "storage_opendal")]
     #[error(transparent)]
     Store(#[from] Box<opendal::Error>),
+
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 
     #[error("Unable to read data from file {}", path.display().to_string())]
     UnableToReadBytes { path: PathBuf },
@@ -40,13 +50,11 @@ pub enum StorageError {
 
     #[error(transparent)]
     Any(#[from] Box<dyn std::error::Error + Send + Sync>),
-
-    #[error("operation is not supported by this storage driver")]
-    NotSupported,
 }
 
 pub type StorageResult<T> = std::result::Result<T, StorageError>;
 
+#[cfg(feature = "storage_opendal")]
 impl From<opendal::Error> for StorageError {
     fn from(val: opendal::Error) -> Self {
         Self::Store(Box::new(val))
@@ -56,6 +64,67 @@ impl From<opendal::Error> for StorageError {
 pub struct Storage {
     pub stores: BTreeMap<String, Box<dyn StoreDriver>>,
     pub strategy: Box<dyn strategies::StorageStrategy>,
+}
+
+/// Builds the default [`Storage`] from `config.storage`.
+///
+/// Mirrors [`crate::cache::create_cache_provider`]: the `kind`-tagged config
+/// selects a driver via its factory function. Runs during
+/// [`crate::boot::create_context`], before [`crate::app::Hooks::after_context`]
+/// — which still runs afterward and can freely replace the result via
+/// `ctx.into_builder().storage(..).build()`, exactly as it does today.
+///
+/// # Errors
+///
+/// Returns an error if the selected driver fails to initialize (e.g. an
+/// invalid `local` path, or a malformed cloud-provider client).
+pub fn create_storage_provider(config: &crate::config::Config) -> StorageResult<Storage> {
+    use crate::config::StorageConfig;
+
+    let driver = match &config.storage {
+        #[cfg(feature = "storage_aws_s3")]
+        StorageConfig::Aws(c) => {
+            // An empty string means unset: `${AWS_KEY:-}` style templating
+            // yields "" for a missing variable, and "" is never a real key.
+            let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
+            let endpoint = non_empty(&c.endpoint);
+            match (non_empty(&c.access_key_id), non_empty(&c.secret_access_key)) {
+                (Some(key_id), Some(secret_key)) => {
+                    let credentials = drivers::aws::Credential {
+                        key_id,
+                        secret_key,
+                        token: non_empty(&c.session_token),
+                    };
+                    match endpoint {
+                        Some(endpoint) => drivers::aws::with_credentials_and_endpoint(
+                            &c.bucket,
+                            &c.region,
+                            &endpoint,
+                            credentials,
+                        )?,
+                        None => drivers::aws::with_credentials(&c.bucket, &c.region, credentials)?,
+                    }
+                }
+                _ => match endpoint {
+                    Some(endpoint) => drivers::aws::with_endpoint(&c.bucket, &c.region, &endpoint)?,
+                    None => drivers::aws::new(&c.bucket, &c.region)?,
+                },
+            }
+        }
+        #[cfg(feature = "storage_gcp")]
+        StorageConfig::Gcp(c) => drivers::gcp::new(&c.bucket, &c.credential_path)?,
+        #[cfg(feature = "storage_azure")]
+        StorageConfig::Azure(c) => {
+            drivers::azure::new(&c.container, &c.account_name, &c.access_key, &c.endpoint)?
+        }
+        StorageConfig::Local(c) => match &c.path {
+            Some(path) => drivers::local::new_with_prefix(path)?,
+            None => drivers::local::new(),
+        },
+        StorageConfig::Null => drivers::null::new(),
+    };
+
+    Ok(Storage::single(driver))
 }
 
 impl Storage {
@@ -214,52 +283,6 @@ impl Storage {
         self.delete_with_policy(path, &*self.strategy).await
     }
 
-    /// Returns a URL clients can `GET` to read the object at `path`,
-    /// signed with `expire` TTL when the underlying driver supports
-    /// presigning (S3, GCS, Azure). For drivers without a URL concept
-    /// (in-memory, null), returns [`StorageError::NotSupported`] so the
-    /// caller can fall back to proxying bytes.
-    ///
-    /// # Errors
-    ///
-    /// Propagates errors from the primary store's
-    /// [`StoreDriver::presign_read`] (or `NotSupported`).
-    pub async fn presign_read(
-        &self,
-        path: &Path,
-        expire: std::time::Duration,
-    ) -> StorageResult<String> {
-        self.primary_store()?.presign_read(path, expire).await
-    }
-
-    /// Returns a presigned PUT URL clients can upload bytes to
-    /// directly. See [`StoreDriver::presign_write`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates errors from the primary store's
-    /// [`StoreDriver::presign_write`] (or `NotSupported`).
-    pub async fn presign_write(
-        &self,
-        path: &Path,
-        expire: std::time::Duration,
-    ) -> StorageResult<String> {
-        self.primary_store()?.presign_write(path, expire).await
-    }
-
-    /// Returns the first store in the map. Storage built via
-    /// [`Storage::single`] always has exactly one store; multi-store
-    /// strategies pick the first key insertion order, which for
-    /// `BTreeMap` is alphabetical by name.
-    fn primary_store(&self) -> StorageResult<&dyn StoreDriver> {
-        let (_, store) = self
-            .stores
-            .iter()
-            .next()
-            .ok_or_else(|| StorageError::StoreNotFound("no stores configured".into()))?;
-        Ok(&**store)
-    }
-
     /// Deletes content from the storage at the specified path using a specific
     /// strategy.
     ///
@@ -375,6 +398,202 @@ impl Storage {
         strategy: &dyn strategies::StorageStrategy,
     ) -> StorageResult<()> {
         strategy.copy(self, from, to).await
+    }
+
+    /// Checks whether content exists at the specified path.
+    ///
+    /// This method uses the selected strategy for the exists check.
+    ///
+    /// # Examples
+    ///```
+    /// use loco_rs::storage;
+    /// use std::path::Path;
+    /// use bytes::Bytes;
+    /// pub async fn check_exists() {
+    ///     let storage = storage::Storage::single(storage::drivers::mem::new());
+    ///     let path = Path::new("example.txt");
+    ///     storage.upload(path, &Bytes::from("Loco!")).await.unwrap();
+    ///
+    ///     assert!(storage.exists(path).await.unwrap());
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// This method returns an error if the exists check fails or if there is
+    /// an issue with the strategy configuration.
+    pub async fn exists(&self, path: &Path) -> StorageResult<bool> {
+        self.exists_with_policy(path, &*self.strategy).await
+    }
+
+    /// Checks whether content exists at the specified path using a specific
+    /// strategy.
+    ///
+    /// This method allows specifying a custom strategy for the exists check.
+    ///
+    /// # Errors
+    ///
+    /// This method returns an error if the exists check fails or if there is
+    /// an issue with the strategy configuration.
+    pub async fn exists_with_policy(
+        &self,
+        path: &Path,
+        strategy: &dyn strategies::StorageStrategy,
+    ) -> StorageResult<bool> {
+        strategy.exists(self, path).await
+    }
+
+    /// Lists entries whose paths start with the given prefix.
+    ///
+    /// This method uses the selected strategy for the listing operation.
+    ///
+    /// # Examples
+    ///```
+    /// use loco_rs::storage;
+    /// use std::path::Path;
+    /// use bytes::Bytes;
+    /// pub async fn list_entries() {
+    ///     let storage = storage::Storage::single(storage::drivers::mem::new());
+    ///     let path = Path::new("dir/example.txt");
+    ///     storage.upload(path, &Bytes::from("Loco!")).await.unwrap();
+    ///
+    ///     let entries = storage.list(Path::new("dir"), true).await.unwrap();
+    ///     assert_eq!(entries.len(), 1);
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// This method returns an error if the listing operation fails or if
+    /// there is an issue with the strategy configuration.
+    pub async fn list(&self, path: &Path, recursive: bool) -> StorageResult<Vec<ListEntry>> {
+        self.list_with_policy(path, recursive, &*self.strategy)
+            .await
+    }
+
+    /// Lists entries whose paths start with the given prefix using a specific
+    /// strategy.
+    ///
+    /// This method allows specifying a custom strategy for the listing
+    /// operation.
+    ///
+    /// # Errors
+    ///
+    /// This method returns an error if the listing operation fails or if
+    /// there is an issue with the strategy configuration.
+    pub async fn list_with_policy(
+        &self,
+        path: &Path,
+        recursive: bool,
+        strategy: &dyn strategies::StorageStrategy,
+    ) -> StorageResult<Vec<ListEntry>> {
+        strategy.list(self, path, recursive).await
+    }
+
+    /// Retrieves metadata for a single path without downloading its content.
+    ///
+    /// This method uses the selected strategy for the stat operation.
+    ///
+    /// # Examples
+    ///```
+    /// use loco_rs::storage;
+    /// use std::path::Path;
+    /// use bytes::Bytes;
+    /// pub async fn stat_entry() {
+    ///     let storage = storage::Storage::single(storage::drivers::mem::new());
+    ///     let path = Path::new("example.txt");
+    ///     storage.upload(path, &Bytes::from("Loco!")).await.unwrap();
+    ///
+    ///     let entry = storage.stat(path).await.unwrap();
+    ///     assert_eq!(entry.content_length, Some(5));
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// This method returns an error if the stat operation fails or if there
+    /// is an issue with the strategy configuration.
+    pub async fn stat(&self, path: &Path) -> StorageResult<ListEntry> {
+        self.stat_with_policy(path, &*self.strategy).await
+    }
+
+    /// Retrieves metadata for a single path using a specific strategy.
+    ///
+    /// This method allows specifying a custom strategy for the stat
+    /// operation.
+    ///
+    /// # Errors
+    ///
+    /// This method returns an error if the stat operation fails or if there
+    /// is an issue with the strategy configuration.
+    pub async fn stat_with_policy(
+        &self,
+        path: &Path,
+        strategy: &dyn strategies::StorageStrategy,
+    ) -> StorageResult<ListEntry> {
+        strategy.stat(self, path).await
+    }
+
+    /// Builds a presigned `GET` URL for `path` using the selected strategy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver does not support presigning or the
+    /// request could not be built.
+    pub async fn presign_get(
+        &self,
+        path: &Path,
+        expire: Duration,
+    ) -> StorageResult<PresignedRequest> {
+        self.presign_get_with_policy(path, expire, &*self.strategy)
+            .await
+    }
+
+    /// Builds a presigned `GET` URL using a specific strategy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver does not support presigning or the
+    /// request could not be built.
+    pub async fn presign_get_with_policy(
+        &self,
+        path: &Path,
+        expire: Duration,
+        strategy: &dyn strategies::StorageStrategy,
+    ) -> StorageResult<PresignedRequest> {
+        strategy.presign_get(self, path, expire).await
+    }
+
+    /// Builds a presigned `PUT` URL for `path` using the selected strategy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver does not support presigning or the
+    /// request could not be built.
+    pub async fn presign_put(
+        &self,
+        path: &Path,
+        expire: Duration,
+        options: PresignPutOptions,
+    ) -> StorageResult<PresignedRequest> {
+        self.presign_put_with_policy(path, expire, options, &*self.strategy)
+            .await
+    }
+
+    /// Builds a presigned `PUT` URL using a specific strategy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver does not support presigning or the
+    /// request could not be built.
+    pub async fn presign_put_with_policy(
+        &self,
+        path: &Path,
+        expire: Duration,
+        options: PresignPutOptions,
+        strategy: &dyn strategies::StorageStrategy,
+    ) -> StorageResult<PresignedRequest> {
+        strategy.presign_put(self, path, expire, options).await
     }
 
     /// Returns a reference to the store with the specified name if exists.
@@ -502,5 +721,77 @@ impl Storage {
         strategy: &dyn strategies::StorageStrategy,
     ) -> StorageResult<()> {
         strategy.upload_stream(self, path, stream).await
+    }
+}
+
+#[cfg(test)]
+mod config_provider_tests {
+    use super::create_storage_provider;
+    use crate::config::StorageConfig;
+
+    /// Absent `storage:` (the `Null` default) must still produce a usable
+    /// `Storage` — the same fallback `boot::create_context` hardcoded before
+    /// this config field existed.
+    #[tokio::test]
+    async fn null_config_builds_a_storage_whose_default_store_refuses_reads() {
+        let mut config = crate::tests_cfg::config::test_config();
+        config.storage = StorageConfig::Null;
+
+        let storage = create_storage_provider(&config).expect("null driver always builds");
+        let err = storage
+            .exists(std::path::Path::new("anything"))
+            .await
+            .expect_err("null storage refuses every operation");
+        assert!(err.to_string().contains("not supported"));
+    }
+
+    /// A `local` config with a path builds a store rooted there, distinct
+    /// from `local::new()`'s cwd-rooted default.
+    #[tokio::test]
+    async fn local_config_with_path_roots_the_store_there() {
+        let tree = tree_fs::TreeBuilder::default()
+            .drop(true)
+            .create()
+            .expect("temp dir");
+
+        let mut config = crate::tests_cfg::config::test_config();
+        config.storage = StorageConfig::Local(crate::config::LocalStorageConfig {
+            path: Some(tree.root.display().to_string()),
+        });
+
+        let storage = create_storage_provider(&config).expect("local driver builds");
+        let path = std::path::Path::new("probe.txt");
+        storage
+            .upload(path, &bytes::Bytes::from("loco"))
+            .await
+            .expect("upload into the configured root");
+        assert!(tree.root.join("probe.txt").exists());
+    }
+
+    #[cfg(feature = "storage_aws_s3")]
+    #[test]
+    fn aws_empty_strings_count_as_unset_and_endpoint_alone_is_honored() {
+        use crate::config::{AwsStorageConfig, StorageConfig};
+
+        let mut config = crate::tests_cfg::config::test_config();
+        for (key, secret, endpoint) in [
+            ("", "", ""),
+            ("", "", "http://127.0.0.1:9000"),
+            ("k", "s", ""),
+            ("k", "", ""),
+            ("k", "s", "http://127.0.0.1:9000"),
+        ] {
+            let some = |v: &str| Some(v.to_string());
+            config.storage = StorageConfig::Aws(AwsStorageConfig {
+                bucket: "b".into(),
+                region: "us-east-1".into(),
+                endpoint: some(endpoint),
+                access_key_id: some(key),
+                secret_access_key: some(secret),
+                session_token: some(""),
+            });
+            create_storage_provider(&config)
+                .unwrap_or_else(|e| panic!("({key:?},{secret:?},{endpoint:?}) failed: {e}"));
+        }
     }
 }

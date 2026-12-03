@@ -29,6 +29,19 @@ impl Hooks for App {
     }
 ";
 
+pub const APP_HOOKS: &str = r#"
+use loco_rs::prelude::*;
+
+pub struct App;
+
+#[async_trait]
+impl Hooks for App {
+    fn app_name() -> &'static str {
+        env!("CARGO_CRATE_NAME")
+    }
+}
+"#;
+
 pub const APP_TASK: &str = r"
 impl Hooks for App {
     #[allow(unused_variables)]
@@ -42,6 +55,36 @@ async fn connect_workers(ctx: &AppContext, queue: &Queue) -> Result<()> {
     queue.register(DownloadWorker::build(ctx)).await?;
         Ok(())
     }
+";
+
+/// A minimal `frontend/src/routes.tsx` fixture mirroring the shape of
+/// `examples/reference_spa/frontend/src/routes.tsx`, but carrying the
+/// `// scaffold:imports` / `// scaffold:routes` anchor comments the Api
+/// scaffold's `frontend_list.t` injects into. The once-per-app base
+/// `routes.tsx` (workstream 2c) must ship these two markers for real apps.
+pub const ROUTES_TSX_FIXTURE: &str = r"import { createBrowserRouter } from 'react-router'
+import { App } from './App'
+import { Login } from './auth/Login'
+import { RequireAuth } from './auth/RequireAuth'
+import { Home } from './pages/Home'
+// scaffold:imports
+
+export const router = createBrowserRouter([
+  {
+    path: '/',
+    element: <App />,
+    children: [
+      { index: true, element: <Home /> },
+      { path: 'login', element: <Login /> },
+      {
+        element: <RequireAuth />,
+        children: [
+          // scaffold:routes
+        ],
+      },
+    ],
+  },
+])
 ";
 
 pub fn guess_file_by_time(path: &Path, file_format: &str, max_attempts: u32) -> Option<PathBuf> {
@@ -60,3 +103,21 @@ pub fn guess_file_by_time(path: &Path, file_format: &str, max_attempts: u32) -> 
 
     None
 }
+
+/// A minimal `frontend/src/pages/Home.tsx` fixture carrying the
+/// `scaffold:nav` anchor the Api scaffold's `frontend_list.t` injects into.
+pub const HOME_TSX_FIXTURE: &str = r"import { Link } from 'react-router'
+
+export function Home() {
+  return (
+    <div>
+      <h1>Welcome to Loco</h1>
+      <nav>
+        <ul>
+          {/* scaffold:nav */}
+        </ul>
+      </nav>
+    </div>
+  )
+}
+";

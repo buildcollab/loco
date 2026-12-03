@@ -1,0 +1,98 @@
+# cargo-deny — supply-chain policy for the dependency tree.
+#
+# Run locally with `cargo deny check`; CI runs it on every PR. Adding a
+# dependency that is vulnerable, unmaintained, oddly licensed, or not from
+# crates.io fails the build rather than being noticed later.
+#
+# Every `ignore` and `exceptions` entry below carries a reason. An unexplained
+# exemption is how a policy file stops meaning anything.
+
+[graph]
+# The optional storage, cache, queue and TLS features pull in most of the
+# interesting surface; checking the default set would miss them.
+all-features = true
+
+[advisories]
+version = 2
+# `spin 0.9.8` is yanked and arrives via flume -> sqlx-sqlite. There is nothing
+# to do about it here, and a yanked crate is not itself a vulnerability, so it
+# reports without failing.
+yanked = "warn"
+ignore = [
+  { id = "RUSTSEC-2023-0071", reason = """
+The Marvin attack: a timing sidechannel in `rsa`'s private-key operations.
+There is no fixed release — the advisory has been open since 2023 and the
+crate has no patched version.
+
+It reaches the tree only through `reqsign` (via opendal, the cloud storage
+features), which uses it for request signing, not RSA *decryption*. The attack needs an oracle that decrypts attacker-chosen
+ciphertext and leaks timing.
+
+Revisit when `rsa` ships a fix, or if Loco ever grows RSA decryption.
+""" },
+  { id = "RUSTSEC-2024-0449", reason = """
+`unsafe-libyaml` is unmaintained. It is the YAML parser under
+`serde_yaml_ng`, which Loco uses to read its own config files and the
+generators' templates. Those are files the app's developer writes, not
+input from the network, and the advisory reports no vulnerability.
+
+The way out is a parser written in Rust from the start, such as
+`serde-saphyr`. Loco uses `serde_yaml::Value` in about two dozen places and
+`serde-saphyr` has no equivalent yet, so that move is its own change.
+""" },
+  { id = "RUSTSEC-2026-0440", reason = """
+`astral-tokio-tar` is unmaintained; Astral ended maintenance on 2026-11-03 and
+the advisory reports no vulnerability. It is a dev-dependency only, reached
+through `testcontainers` (in `loco-rs` and `loco-gen` tests), so it never
+ships in a Loco build. Clears when `testcontainers` moves to a maintained
+tar crate.
+""" },
+  { id = "RUSTSEC-2026-0543", reason = """
+`chrono` is unmaintained; the advisory reports no vulnerability and no
+alternative release exists. It is part of Loco's public API and also comes in
+through `sea-orm`, `sea-query` and `sqlx`, so replacing it (with `jiff` or
+`time`) needs those crates to move first.
+""" },
+]
+
+[licenses]
+version = 2
+# Permissive licenses only, plus MPL-2.0, whose copyleft is per-file and does
+# not reach code that merely links against it. Loco itself is Apache-2.0.
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "BSD-1-Clause",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+
+# `r-efi` is LGPL-2.1-or-later, which is deliberately not in the list above.
+# It is a UEFI-target dependency of `getrandom`/`wasi` and is compiled only for
+# `*-unknown-uefi` targets — never for anything Loco is built or shipped on.
+[[licenses.exceptions]]
+allow = ["LGPL-2.1-or-later"]
+crate = "r-efi"
+
+[bans]
+# A tree this size legitimately carries several majors of the small crates
+# (rand, thiserror, hashbrown, windows-sys). Failing on that would be noise
+# with no security content, and the dependency-modernization work tracks it
+# separately.
+multiple-versions = "allow"
+# A `*` version requirement, on the other hand, means an unreviewed upgrade can
+# arrive without anyone choosing it.
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

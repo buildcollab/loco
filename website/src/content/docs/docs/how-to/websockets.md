@@ -1,0 +1,18 @@
+---
+title: Add websockets / realtime
+description: Loco has no built-in websocket layer — wire up realtime with an external Axum-compatible crate like socketioxide.
+sidebar:
+  order: 17
+---
+
+Goal: add realtime, bidirectional communication (chat, live updates, notifications) to a Loco app.
+
+If the server only needs to push HTML changes to open pages (new comments, status changes), you may not need a websocket at all. See [Live page updates](/docs/how-to/live-updates), which uses Turbo Streams over server-sent events.
+
+Loco doesn't ship a built-in websocket abstraction. Because a Loco app compiles down to a real `axum::Router<AppContext>` (see [Coming from Axum](/docs/explanation/coming-from-axum)), any Axum-compatible websocket layer mounts onto it the same way it would onto a hand-rolled Axum app — there's no Loco-specific API to learn for this, and no Loco-specific limitation either.
+
+## Chat room example
+
+For a worked example using [socketioxide](https://github.com/Totodore/socketioxide), see the [`loco-rs/chat-rooms`](https://github.com/loco-rs/chat-rooms) reference app. It shows a full chat-room implementation wired into a Loco router.
+
+If you need something other than socketioxide, look for any crate that integrates with `axum::Router` (raw `axum::extract::ws`, `socketioxide`, etc.) and mount it the same way you'd [add a controller](/docs/how-to/add-controller) — as routes on the app's `Router`.

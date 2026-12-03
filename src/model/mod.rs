@@ -3,13 +3,19 @@
 //! Useful when using `sea_orm` and want to propagate errors
 
 pub mod query;
+#[cfg(feature = "multi-tenancy")]
+mod tenant;
 use async_trait::async_trait;
 use sea_orm::DatabaseConnection;
+
+#[cfg(feature = "multi-tenancy")]
+pub use tenant::{TenantActiveModelExt, TenantEntity, TenantQueryExt};
 
 use crate::validation::ModelValidationErrors;
 
 #[derive(thiserror::Error, Debug)]
 #[allow(clippy::module_name_repetitions)]
+#[non_exhaustive]
 pub enum ModelError {
     #[error("Entity already exists")]
     EntityAlreadyExists,
@@ -17,12 +23,16 @@ pub enum ModelError {
     #[error("Entity not found")]
     EntityNotFound,
 
+    #[cfg(feature = "multi-tenancy")]
+    #[error("Cannot change a model's tenant")]
+    TenantMismatch,
+
     #[error(transparent)]
     Validation(#[from] ModelValidationErrors),
 
-    #[cfg(feature = "auth_jwt")]
+    #[cfg(feature = "auth")]
     #[error("jwt error")]
-    Jwt(#[from] jsonwebtoken::errors::Error),
+    Jwt(#[from] crate::auth::jwt::JWTError),
 
     #[error(transparent)]
     DbErr(#[from] sea_orm::DbErr),

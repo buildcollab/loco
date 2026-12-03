@@ -190,10 +190,10 @@ impl Subagent for LoopAgent {
             let out = self.body.run(&current, ctx, sink).await?;
             usage.add(&out.usage);
             current = out.text;
-            if let Some(stop) = &self.stop {
-                if stop(&current) {
-                    break;
-                }
+            if let Some(stop) = &self.stop
+                && stop(&current)
+            {
+                break;
             }
         }
         Ok(SubagentOutput {

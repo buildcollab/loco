@@ -121,14 +121,14 @@ pub(crate) fn parse_answer(message: &Message, asks_user: bool) -> ResumePayload 
         .collect::<Vec<_>>()
         .join("\n");
     for part in &message.parts {
-        if let PartContent::Data(data) = &part.content {
-            if let Some(approved) = data.get("approved").and_then(Value::as_bool) {
-                let input = data
-                    .get("input")
-                    .cloned()
-                    .or_else(|| (!text.is_empty()).then(|| json!(text)));
-                return ResumePayload { approved, input };
-            }
+        if let PartContent::Data(data) = &part.content
+            && let Some(approved) = data.get("approved").and_then(Value::as_bool)
+        {
+            let input = data
+                .get("input")
+                .cloned()
+                .or_else(|| (!text.is_empty()).then(|| json!(text)));
+            return ResumePayload { approved, input };
         }
     }
     if asks_user {

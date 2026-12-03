@@ -23,8 +23,7 @@ use std::{
 
 use crate::{
     bgworker,
-    cargo_config::CargoConfig,
-    config::{self, Config},
+    config::{self, Config, QueueConfig},
     depcheck, Error, Result,
 };
 
@@ -37,7 +36,7 @@ const QUEUE_CONN_FAILED: &str = "queue connection: failed";
 const QUEUE_NOT_CONFIGURED: &str = "queue not configured?";
 
 // versions health
-const MIN_SEAORMCLI_VER: &str = "1.1.0";
+const MIN_SEAORMCLI_VER: &str = "2.0.0-rc";
 static MIN_DEP_VERSIONS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
 static RE_CRATE_VERSION: OnceLock<Regex> = OnceLock::new();
 
@@ -50,7 +49,7 @@ fn get_min_dep_versions() -> &'static HashMap<&'static str, &'static str> {
         let mut min_vers = HashMap::new();
 
         min_vers.insert("tokio", "1.33.0");
-        min_vers.insert("sea-orm", "1.1.0");
+        min_vers.insert("sea-orm", "2.0.0-rc");
         min_vers.insert("validator", "0.20.0");
         min_vers.insert("axum", "0.8.1");
 
@@ -99,7 +98,10 @@ pub fn check_cratesio_version(crate_name: &str, current_version: &str) -> Result
 
 /// Represents different resources that can be checked.
 #[derive(PartialOrd, PartialEq, Eq, Ord, Debug)]
+#[non_exhaustive]
 pub enum Resource {
+    /// Settings that are safe in development and dangerous in production.
+    ProductionSafety,
     SeaOrmCLI,
     Database,
     Queue,
@@ -203,7 +205,12 @@ pub async fn run_all<H: crate::app::Hooks>(
         }
     }
 
-    if !production {
+    if production {
+        checks.insert(
+            Resource::ProductionSafety,
+            check_production_safety(&app_context.config),
+        );
+    } else {
         checks.insert(Resource::Deps, check_deps()?);
         checks.insert(Resource::SeaOrmCLI, check_seaorm_cli()?);
         checks.insert(
@@ -215,16 +222,101 @@ pub async fn run_all<H: crate::app::Hooks>(
     Ok(checks)
 }
 
+/// Flags configuration that is fine in development and harmful in production.
+///
+/// The checks skipped in production — the dependency audit, the `sea-orm-cli`
+/// probe, the crates.io version lookup — are all about the machine you develop
+/// on, and they have nothing to say about a server. Dropping them without
+/// putting anything in their place left `doctor` doing *less* work in the one
+/// environment where being wrong is expensive. These are the settings that make
+/// a production app unreachable, wipe its data, or leak its internals.
+#[must_use]
+pub fn check_production_safety(config: &Config) -> Check {
+    let mut problems = Vec::new();
+
+    // Loopback inside a container or VM is unreachable from anywhere else, and
+    // the symptom — connection refused through the proxy — points at the proxy.
+    let binding = config.server.binding.as_str();
+    if binding == "localhost" || binding == "127.0.0.1" || binding == "::1" {
+        problems.push(format!(
+            "server.binding is `{binding}`, which only accepts connections from the machine \
+             itself. Use `0.0.0.0` to serve traffic from outside it."
+        ));
+    }
+
+    if config.logger.pretty_backtrace {
+        problems.push(
+            "logger.pretty_backtrace sets RUST_BACKTRACE=1, which costs performance and puts \
+             source paths into your logs."
+                .to_string(),
+        );
+    }
+
+    #[cfg(feature = "with-db")]
+    {
+        if config.database.dangerously_truncate {
+            problems
+                .push("database.dangerously_truncate empties every table on startup.".to_string());
+        }
+        if config.database.dangerously_recreate {
+            problems.push("database.dangerously_recreate drops the schema on startup.".to_string());
+        }
+    }
+
+    if config
+        .queue
+        .as_ref()
+        .is_some_and(QueueConfig::dangerously_flush)
+    {
+        problems.push("the queue is configured to flush all jobs on startup.".to_string());
+    }
+
+    #[cfg(feature = "auth_session")]
+    {
+        let secret = config
+            .auth
+            .as_ref()
+            .and_then(|a| a.session.as_ref())
+            .and_then(|s| s.secret.as_deref());
+        if crate::auth::cookies::uses_default_secret(config) {
+            problems.push(
+                "auth.session.secret is not set, so session and OAuth cookies would be signed \
+                 with the public development default (and are refused in production). Set it \
+                 from the environment, e.g. `secret: {{ get_env(name=\"SESSION_SECRET\") }}`."
+                    .to_string(),
+            );
+        } else if secret.is_some_and(|s| s.len() < 32) {
+            problems.push(
+                "auth.session.secret is shorter than 32 characters; use a long random value \
+                 (`openssl rand -base64 64`)."
+                    .to_string(),
+            );
+        }
+    }
+
+    if problems.is_empty() {
+        Check {
+            status: CheckStatus::Ok,
+            message: "production settings: safe".to_string(),
+            description: None,
+        }
+    } else {
+        Check {
+            status: CheckStatus::NotOk,
+            message: "production settings: unsafe".to_string(),
+            description: Some(problems.join("\n   ")),
+        }
+    }
+}
+
 /// Checks "blessed" / major dependencies in a Loco app Cargo.toml, and
 /// recommend to update.
 /// Only if a dep exists, we check it against a min version
 /// # Errors
 /// Returns error if fails
 pub fn check_deps() -> Result<Check> {
-    let cargolock = CargoConfig::lock_from_current_dir()?;
-
     let crate_statuses =
-        depcheck::check_crate_versions(&cargolock, get_min_dep_versions().clone())?;
+        depcheck::check_crate_versions("Cargo.lock", get_min_dep_versions().clone())?;
     let mut report = String::new();
     let _ = write!(report, "Dependencies");
     let mut all_ok = true;
@@ -292,8 +384,8 @@ pub async fn check_db(config: &crate::config::Database) -> Check {
 
 /// Checks the Redis connection.
 pub async fn check_queue(config: &Config) -> Check {
-    if let Ok(Some(queue)) = bgworker::create_queue_provider(config).await {
-        match queue.ping().await {
+    match bgworker::create_queue_provider(config).await {
+        Ok(Some(queue)) => match queue.ping().await {
             Ok(()) => Check {
                 status: CheckStatus::Ok,
                 message: format!("{}: {}", queue.describe(), QUEUE_CONN_OK),
@@ -304,13 +396,12 @@ pub async fn check_queue(config: &Config) -> Check {
                 message: format!("{}: {}", queue.describe(), QUEUE_CONN_FAILED),
                 description: Some(err.to_string()),
             },
-        }
-    } else {
-        Check {
+        },
+        _ => Check {
             status: CheckStatus::NotConfigure,
             message: QUEUE_NOT_CONFIGURED.to_string(),
             description: None,
-        }
+        },
     }
 }
 
@@ -388,5 +479,131 @@ pub fn check_published_loco_version() -> Result<Check> {
             message: format!("Checking Loco version failed: {e}"),
             description: None,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_production_safety, CheckStatus};
+    use crate::config::Config;
+
+    /// A production config with nothing wrong with it.
+    fn config(overrides: &str) -> Config {
+        let base = format!(
+            "
+logger:
+  enable: true
+  pretty_backtrace: false
+  level: info
+  format: json
+server:
+  port: 5150
+  binding: 0.0.0.0
+  host: https://example.com
+  middlewares: {{}}
+database:
+  uri: sqlite://app.sqlite?mode=rwc
+  enable_logging: false
+  connect_timeout: 500
+  idle_timeout: 500
+  min_connections: 1
+  max_connections: 10
+  auto_migrate: true
+  dangerously_truncate: false
+  dangerously_recreate: false
+auth:
+  session:
+    secret: a-long-random-production-secret-0123456789abcdef
+{overrides}"
+        );
+        serde_yaml::from_str(&base).expect("test config parses")
+    }
+
+    #[test]
+    fn a_sound_production_config_passes() {
+        assert_eq!(check_production_safety(&config("")).status, CheckStatus::Ok);
+    }
+
+    /// The failure the deploy guide's "all green" used to hide: an app bound to
+    /// loopback answers on the host and refuses every connection from outside it.
+    #[test]
+    fn a_loopback_binding_is_reported() {
+        for binding in ["localhost", "127.0.0.1", "::1"] {
+            let mut cfg = config("");
+            cfg.server.binding = binding.to_string();
+            let check = check_production_safety(&cfg);
+            assert_eq!(
+                check.status,
+                CheckStatus::NotOk,
+                "`{binding}` should be reported as unreachable from outside the host"
+            );
+            assert!(check.description.unwrap().contains("0.0.0.0"));
+        }
+    }
+
+    #[test]
+    fn destructive_database_flags_are_reported() {
+        let mut cfg = config("");
+        cfg.database.dangerously_truncate = true;
+        let check = check_production_safety(&cfg);
+        assert_eq!(check.status, CheckStatus::NotOk);
+        assert!(check.description.unwrap().contains("empties every table"));
+
+        let mut cfg = config("");
+        cfg.database.dangerously_recreate = true;
+        assert_eq!(check_production_safety(&cfg).status, CheckStatus::NotOk);
+    }
+
+    #[test]
+    fn pretty_backtrace_is_reported() {
+        let mut cfg = config("");
+        cfg.logger.pretty_backtrace = true;
+        let check = check_production_safety(&cfg);
+        assert_eq!(check.status, CheckStatus::NotOk);
+        assert!(check.description.unwrap().contains("RUST_BACKTRACE"));
+    }
+
+    /// Every problem is reported at once, so a deploy is not a sequence of
+    /// one-at-a-time discoveries.
+    #[test]
+    fn all_problems_are_reported_together() {
+        let mut cfg = config("");
+        cfg.server.binding = "localhost".to_string();
+        cfg.logger.pretty_backtrace = true;
+        cfg.database.dangerously_truncate = true;
+
+        let description = check_production_safety(&cfg)
+            .description
+            .expect("problems are described");
+        assert_eq!(description.lines().count(), 3, "got:\n{description}");
+    }
+
+    #[cfg(feature = "auth_session")]
+    #[test]
+    fn a_missing_short_or_default_session_secret_is_reported() {
+        use crate::config::DEV_SESSION_SECRET;
+
+        let with_secret = |secret: Option<&str>| {
+            let mut cfg = config("");
+            cfg.auth.as_mut().unwrap().session.as_mut().unwrap().secret =
+                secret.map(str::to_string);
+            check_production_safety(&cfg)
+        };
+
+        for secret in [None, Some(""), Some(DEV_SESSION_SECRET)] {
+            let check = with_secret(secret);
+            assert_eq!(check.status, CheckStatus::NotOk, "{secret:?}");
+            assert!(check
+                .description
+                .unwrap()
+                .contains("auth.session.secret is not set"));
+        }
+        let check = with_secret(Some("short"));
+        assert_eq!(check.status, CheckStatus::NotOk);
+        assert!(check.description.unwrap().contains("shorter than 32"));
+
+        let mut cfg = config("");
+        cfg.auth = None;
+        assert_eq!(check_production_safety(&cfg).status, CheckStatus::NotOk);
     }
 }

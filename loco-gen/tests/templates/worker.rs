@@ -1,7 +1,7 @@
 use super::utils::APP_WORKER;
 use insta::assert_snapshot;
+use loco_gen::RRgen;
 use loco_gen::{collect_messages, generate, AppInfo, Component};
-use rrgen::RRgen;
 use std::fs;
 
 macro_rules! configure_insta {
@@ -36,6 +36,7 @@ fn can_generate() {
         component,
         &AppInfo {
             app_name: "tester".to_string(),
+            working_dir: tree_fs.root.clone(),
         },
     )
     .expect("Failed to generate components");
@@ -43,7 +44,7 @@ fn can_generate() {
     assert_eq!(
         collect_messages(&gen_result),
         r"* Test for worker `RegisterEmail` was added successfully. Run `cargo test`.
-* A worker `RegisterEmail` was added successfully. Run with `cargo run start --worker`.
+* A worker `RegisterEmail` was added successfully. Run with `cargo loco start --worker`.
 "
     );
 

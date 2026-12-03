@@ -23,7 +23,7 @@ pub mod conversations {
     #[sea_orm(table_name = "conversations")]
     pub struct Model {
         #[sea_orm(primary_key)]
-        pub id: i32,
+        pub id: i64,
         #[sea_orm(unique)]
         pub pid: Uuid,
         /// The agent's registry name (see `conversations.agent_id`).
@@ -60,10 +60,10 @@ pub mod messages {
     #[sea_orm(table_name = "messages")]
     pub struct Model {
         #[sea_orm(primary_key)]
-        pub id: i32,
+        pub id: i64,
         #[sea_orm(unique)]
         pub pid: Uuid,
-        pub conversation_id: i32,
+        pub conversation_id: i64,
         pub role: String,
         pub content: Option<String>,
         /// Canonical AG-UI message parts; round-trips into provider history.
@@ -93,10 +93,10 @@ pub mod tool_calls {
     #[sea_orm(table_name = "tool_calls")]
     pub struct Model {
         #[sea_orm(primary_key)]
-        pub id: i32,
+        pub id: i64,
         #[sea_orm(unique)]
         pub pid: Uuid,
-        pub message_id: i32,
+        pub message_id: i64,
         pub tool_call_id: String,
         pub name: String,
         #[sea_orm(column_type = "JsonBinary", nullable)]
@@ -122,13 +122,13 @@ pub mod context_items {
     #[sea_orm(table_name = "context_items")]
     pub struct Model {
         #[sea_orm(primary_key)]
-        pub id: i32,
+        pub id: i64,
         #[sea_orm(unique)]
         pub pid: Uuid,
-        pub conversation_id: i32,
+        pub conversation_id: i64,
         /// Optional message this context item is attached to (message-scoped
         /// context/attachments). `NULL` = conversation-scoped.
-        pub message_id: Option<i32>,
+        pub message_id: Option<i64>,
         pub kind: String,
         pub name: String,
         pub reference: Option<String>,
@@ -152,11 +152,11 @@ pub mod agent_runs {
     #[sea_orm(table_name = "agent_runs")]
     pub struct Model {
         #[sea_orm(primary_key)]
-        pub id: i32,
+        pub id: i64,
         #[sea_orm(unique)]
         pub pid: Uuid,
         pub run_id: String,
-        pub conversation_id: Option<i32>,
+        pub conversation_id: Option<i64>,
         /// The task state, in its stored form (see
         /// [`TaskState`](crate::agui::task::TaskState)).
         pub status: String,
@@ -219,14 +219,14 @@ pub mod memories {
     #[sea_orm(table_name = "memories")]
     pub struct Model {
         #[sea_orm(primary_key)]
-        pub id: i32,
+        pub id: i64,
         #[sea_orm(unique)]
         pub pid: Uuid,
         /// Tenant scope (matches `conversations.scope`); `NULL` = global.
         #[sea_orm(column_type = "JsonBinary", nullable)]
         pub scope: Option<Json>,
         /// Optional owning conversation; `NULL` = tenant/global memory.
-        pub conversation_id: Option<i32>,
+        pub conversation_id: Option<i64>,
         pub kind: Option<String>,
         #[sea_orm(column_type = "Text")]
         pub content: String,
@@ -252,10 +252,10 @@ pub mod artifacts {
     #[sea_orm(table_name = "artifacts")]
     pub struct Model {
         #[sea_orm(primary_key)]
-        pub id: i32,
+        pub id: i64,
         #[sea_orm(unique)]
         pub pid: Uuid,
-        pub conversation_id: i32,
+        pub conversation_id: i64,
         pub name: String,
         pub kind: Option<String>,
         pub content: Option<String>,
@@ -285,7 +285,7 @@ pub mod agent_push_configs {
     #[sea_orm(table_name = "agent_push_configs")]
     pub struct Model {
         #[sea_orm(primary_key)]
-        pub id: i32,
+        pub id: i64,
         #[sea_orm(unique)]
         pub pid: Uuid,
         pub task_id: String,

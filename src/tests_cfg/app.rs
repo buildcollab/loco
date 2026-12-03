@@ -22,8 +22,10 @@ pub async fn get_app_context() -> AppContext {
         #[cfg(feature = "with-db")]
         db: super::db::dummy_connection().await,
         queue_provider: None,
+        #[cfg(feature = "cable")]
         cable: None,
         config: test_config(),
+        #[cfg(feature = "mailer")]
         mailer: None,
         storage: Storage::single(storage::drivers::mem::new()).into(),
         cache: cache.into(),

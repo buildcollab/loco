@@ -145,7 +145,7 @@ pub use hub::{
     RunHandle, RunHub, DEFAULT_BUFFER_CAP, STREAM_RESET,
 };
 #[cfg(feature = "with-db")]
-pub use hub::{run_hub, SharedRunHub};
+pub use hub::{run_hub, shutdown_run_hub, SharedRunHub};
 pub use interact::builtin_interact_tools;
 pub use memory::builtin_memory_tools;
 pub use permissions::PermissionRules;
@@ -195,3 +195,19 @@ pub use transport::{
     MpscSink, NullSink,
 };
 pub use workflow::{LoopAgent, ParallelAgent, SequentialAgent, StopWhen};
+
+/// Stop the agent runtime's background work and end every open run stream, so
+/// SSE responses close and graceful shutdown can finish.
+///
+/// Shuts down the run hub (the one in `ctx.shared_store`, if an app supplied
+/// its own, and the one [`run_hub`] selected from `agui.hub`). Runs in flight
+/// are not cancelled; see [`hub::RunHub::shutdown`]. The default
+/// [`Hooks::serve`](crate::app::Hooks::serve) calls this on a shutdown signal;
+/// an app that overrides `serve` should call it too.
+pub fn shutdown(ctx: &crate::app::AppContext) {
+    if let Some(hub) = ctx.shared_store.get::<std::sync::Arc<dyn hub::RunHub>>() {
+        hub.shutdown();
+    }
+    #[cfg(feature = "with-db")]
+    shutdown_run_hub();
+}

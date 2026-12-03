@@ -2,31 +2,31 @@
 // TODO: should be more properly aligned with extracting out the db-related gen
 // code and then feature toggling it
 #![allow(dead_code)]
+mod rrgen;
 pub use rrgen::{GenResult, RRgen};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 mod controller;
 use colored::Colorize;
 use std::fmt::Write;
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 
 #[cfg(feature = "with-db")]
 mod agent;
+pub mod column;
 #[cfg(feature = "with-db")]
 mod infer;
 #[cfg(feature = "with-db")]
 mod migration;
 #[cfg(feature = "with-db")]
 mod model;
+mod notifier;
+mod oauth;
 #[cfg(feature = "with-db")]
 mod scaffold;
 pub mod template;
-pub mod tera_ext;
 #[cfg(test)]
 mod testutil;
 
@@ -58,171 +58,6 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Serialize, Deserialize, Debug)]
-struct FieldType {
-    name: String,
-    rust: RustType,
-    schema: String,
-    col_type: String,
-    #[serde(default)]
-    arity: usize,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum RustType {
-    String(String),
-    Map(HashMap<String, String>),
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Mappings {
-    field_types: Vec<FieldType>,
-}
-impl Mappings {
-    fn error_unrecognized_default_field(&self, field: &str) -> Error {
-        Self::error_unrecognized(field, &self.all_names())
-    }
-
-    fn error_unrecognized(field: &str, allow_fields: &[&String]) -> Error {
-        Error::Message(format!(
-            "type: `{}` not found. try any of: `{}`",
-            field,
-            allow_fields
-                .iter()
-                .map(|&s| s.clone())
-                .collect::<Vec<String>>()
-                .join(",")
-        ))
-    }
-
-    /// Resolves the Rust type for a given field with optional parameters.
-    ///
-    /// # Errors
-    ///
-    /// if rust field not exists or invalid parameters
-    pub fn rust_field_with_params(&self, field: &str, params: &Vec<String>) -> Result<&str> {
-        match field {
-            "array" | "array^" | "array!" => {
-                if let RustType::Map(ref map) = self.rust_field_kind(field)? {
-                    if let [single] = params.as_slice() {
-                        let keys: Vec<&String> = map.keys().collect();
-                        Ok(map
-                            .get(single)
-                            .ok_or_else(|| Self::error_unrecognized(field, &keys))?)
-                    } else {
-                        Err(self.error_unrecognized_default_field(field))
-                    }
-                } else {
-                    Err(Error::Message(
-                        "array field should configured as array".to_owned(),
-                    ))
-                }
-            }
-
-            _ => self.rust_field(field),
-        }
-    }
-
-    /// Resolves the Rust type for a given field.
-    ///
-    /// # Errors
-    ///
-    /// When the given field not recognized
-    pub fn rust_field_kind(&self, field: &str) -> Result<&RustType> {
-        self.field_types
-            .iter()
-            .find(|f| f.name == field)
-            .map(|f| &f.rust)
-            .ok_or_else(|| self.error_unrecognized_default_field(field))
-    }
-
-    /// Resolves the Rust type for a given field.
-    ///
-    /// # Errors
-    ///
-    /// When the given field not recognized
-    pub fn rust_field(&self, field: &str) -> Result<&str> {
-        self.field_types
-            .iter()
-            .find(|f| f.name == field)
-            .map(|f| &f.rust)
-            .ok_or_else(|| self.error_unrecognized_default_field(field))
-            .and_then(|rust_type| match rust_type {
-                RustType::String(s) => Ok(s),
-                RustType::Map(_) => Err(Error::Message(format!(
-                    "type `{field}` need params to get the rust field type"
-                ))),
-            })
-            .map(std::string::String::as_str)
-    }
-
-    /// Retrieves the schema field associated with the given field.
-    ///
-    /// # Errors
-    ///
-    /// When the given field not recognized
-    pub fn schema_field(&self, field: &str) -> Result<&str> {
-        self.field_types
-            .iter()
-            .find(|f| f.name == field)
-            .map(|f| f.schema.as_str())
-            .ok_or_else(|| self.error_unrecognized_default_field(field))
-    }
-
-    /// Retrieves the column type field associated with the given field.
-    ///
-    /// # Errors
-    ///
-    /// When the given field not recognized
-    pub fn col_type_field(&self, field: &str) -> Result<&str> {
-        self.field_types
-            .iter()
-            .find(|f| f.name == field)
-            .map(|f| f.col_type.as_str())
-            .ok_or_else(|| self.error_unrecognized_default_field(field))
-    }
-
-    /// Retrieves the column type arity associated with the given field.
-    ///
-    /// # Errors
-    ///
-    /// When the given field not recognized
-    pub fn col_type_arity(&self, field: &str) -> Result<usize> {
-        self.field_types
-            .iter()
-            .find(|f| f.name == field)
-            .map(|f| f.arity)
-            .ok_or_else(|| self.error_unrecognized_default_field(field))
-    }
-
-    #[must_use]
-    pub fn all_names(&self) -> Vec<&String> {
-        self.field_types.iter().map(|f| &f.name).collect::<Vec<_>>()
-    }
-}
-
-static MAPPINGS: OnceLock<Mappings> = OnceLock::new();
-
-/// Get type mapping for generation
-///
-/// # Panics
-///
-/// Panics if loading fails
-pub fn get_mappings() -> &'static Mappings {
-    MAPPINGS.get_or_init(|| {
-        let json_data = include_str!("./mappings.json");
-        serde_json::from_str(json_data).expect("JSON was not well-formatted")
-    })
-}
-
-#[derive(clap::ValueEnum, Clone, Debug)]
-pub enum ScaffoldKind {
-    Api,
-    Html,
-    Htmx,
-}
-
 #[derive(Debug, Clone)]
 pub enum DeploymentKind {
     Docker {
@@ -232,6 +67,15 @@ pub enum DeploymentKind {
     Nginx {
         host: String,
         port: i32,
+    },
+    Lambda {
+        /// Whether the app uses a database. Controls the `Migrator` import and
+        /// the `create_app` generic in the generated Lambda entrypoint.
+        db: bool,
+        /// Runtime asset directories to bundle into the Lambda zip, alongside
+        /// the always-included `config/`. Detected from the app's config so
+        /// nothing is hardcoded (e.g. `assets/` when static serving is on).
+        include_paths: Vec<PathBuf>,
     },
 }
 
@@ -270,8 +114,15 @@ pub enum Component {
         /// Model and params fields, eg. title:string hits:int
         fields: Vec<(String, String)>,
 
-        // k
-        kind: ScaffoldKind,
+        /// Whether to also emit the React-SPA frontend (hooks + pages + routes
+        /// injection). Set when the app has a clientside `frontend/`; when
+        /// `false` only the typed backend (DTO + controller) is emitted.
+        frontend: bool,
+
+        /// Whether the generated handlers take an `auth::JWT` extractor.
+        /// Scaffolds are authenticated by default (secure by default); the CLI
+        /// sets this to `false` for `--no-auth`, which emits public routes.
+        auth: bool,
     },
     #[cfg(feature = "with-db")]
     Agent {
@@ -287,8 +138,10 @@ pub enum Component {
         /// Action names
         actions: Vec<String>,
 
-        // kind
-        kind: ScaffoldKind,
+        /// Whether the generated handlers take an `auth::JWT` extractor.
+        /// Unlike the scaffold, a bare controller is public by default — it has
+        /// no model or DTO to protect — and the CLI sets this via `--auth`.
+        auth: bool,
     },
     Task {
         /// Name of the thing to generate
@@ -307,6 +160,11 @@ pub enum Component {
         /// Name of the thing to generate
         name: String,
     },
+    /// A notification type delivered to Slack, webhooks and email.
+    Notifier {
+        /// Name of the thing to generate
+        name: String,
+    },
     Data {
         /// Name of the thing to generate
         name: String,
@@ -314,15 +172,28 @@ pub enum Component {
     Deployment {
         kind: DeploymentKind,
     },
+    /// OAuth sign-in for one provider (`github`, `google`, or a generic one).
+    OAuth {
+        /// The provider's name; also its key under `auth.oauth.providers`.
+        provider: String,
+    },
 }
 
 pub struct AppInfo {
     pub app_name: String,
+
+    /// Root of the app being generated into.
+    ///
+    /// The same directory `RRgen` writes to, so post-generation checks look at
+    /// the files that were just written rather than at the process's current
+    /// directory. `RRgen::default()` resolves relative to the cwd, so a caller
+    /// that uses it should pass `"."`.
+    pub working_dir: PathBuf,
 }
 
 #[must_use]
 pub fn new_generator() -> RRgen {
-    RRgen::default().add_template_engine(tera_ext::new())
+    RRgen::default()
 }
 
 /// Generate a component
@@ -350,8 +221,9 @@ pub fn generate(rrgen: &RRgen, component: Component, appinfo: &AppInfo) -> Resul
             name,
             with_tz,
             fields,
-            kind,
-        } => scaffold::generate(rrgen, &name, with_tz, &fields, &kind, appinfo)?,
+            frontend,
+            auth,
+        } => scaffold::generate(rrgen, &name, with_tz, &fields, frontend, auth, appinfo)?,
         #[cfg(feature = "with-db")]
         Component::Migration {
             name,
@@ -363,8 +235,8 @@ pub fn generate(rrgen: &RRgen, component: Component, appinfo: &AppInfo) -> Resul
         Component::Controller {
             name,
             actions,
-            kind,
-        } => controller::generate(rrgen, &name, &actions, &kind, appinfo)?,
+            auth,
+        } => controller::generate(rrgen, &name, &actions, auth, appinfo)?,
         Component::Task { name } => {
             let vars = json!({"name": name, "pkg_name": appinfo.app_name});
             render_template(rrgen, Path::new("task"), &vars)?
@@ -385,6 +257,8 @@ pub fn generate(rrgen: &RRgen, component: Component, appinfo: &AppInfo) -> Resul
             let vars = json!({ "name": name });
             render_template(rrgen, Path::new("mailer"), &vars)?
         }
+        Component::Notifier { name } => notifier::generate(rrgen, &name, appinfo)?,
+        Component::OAuth { provider } => oauth::generate(rrgen, &provider, appinfo)?,
         Component::Deployment { kind } => match kind {
             DeploymentKind::Docker {
                 copy_paths,
@@ -406,6 +280,20 @@ pub fn generate(rrgen: &RRgen, component: Component, appinfo: &AppInfo) -> Resul
                 });
                 render_template(rrgen, Path::new("deployment/nginx"), &vars)?
             }
+            DeploymentKind::Lambda { db, include_paths } => {
+                // `config/` is required by every Loco app at runtime; detected
+                // asset dirs (if any) follow. This becomes the cargo-lambda
+                // `include` array so the zip carries everything read from disk.
+                let include = std::iter::once("config".to_string())
+                    .chain(include_paths.iter().map(|p| p.display().to_string()))
+                    .collect::<Vec<_>>();
+                let vars = json!({
+                    "pkg_name": appinfo.app_name,
+                    "db": db,
+                    "include": include,
+                });
+                render_template(rrgen, Path::new("deployment/lambda"), &vars)?
+            }
         },
         Component::Data { name } => {
             let vars = json!({ "name": name });
@@ -413,7 +301,82 @@ pub fn generate(rrgen: &RRgen, component: Component, appinfo: &AppInfo) -> Resul
         }
     };
 
+    #[cfg(feature = "with-db")]
+    verify_migrations_registered(&appinfo.working_dir)?;
+
     Ok(get_result)
+}
+
+/// Path of the migrator that decides which migrations actually run.
+#[cfg(feature = "with-db")]
+const MIGRATOR: &str = "migration/src/lib.rs";
+
+/// Anchor the generator injects the registration line above.
+#[cfg(feature = "with-db")]
+const MIGRATOR_ANCHOR: &str = "inject-above";
+
+/// Fails if a migration exists on disk but is not registered in the migrator.
+///
+/// A migration is registered by two injections into [`MIGRATOR`]: a `mod`
+/// declaration and a `Box::new(..)` entry in `migrations()`. rrgen 0.6 fails
+/// when either injection cannot find its anchor, which covers the migration
+/// being generated right now.
+///
+/// This covers what that cannot: a registration that went missing on an earlier
+/// run or by hand. The migrator is ordinary source, and an entry deleted from it
+/// leaves no trace — the migration still compiles, so nothing complains; it
+/// never runs, so the table is never created; `db entities` then correctly finds
+/// no table and writes an empty entity; and the failure finally surfaces as a
+/// 500 on the first insert. Checking the whole directory on every generation is
+/// the cheapest place to notice.
+#[cfg(feature = "with-db")]
+fn verify_migrations_registered(working_dir: &Path) -> Result<()> {
+    let migrator_path = working_dir.join(MIGRATOR);
+    // No migrator: an app generated without a database. Nothing to check.
+    let Ok(migrator) = fs::read_to_string(&migrator_path) else {
+        return Ok(());
+    };
+
+    let Ok(entries) = fs::read_dir(migrator_path.parent().unwrap_or(working_dir)) else {
+        return Ok(());
+    };
+
+    let mut unregistered = entries
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let stem = path.file_stem()?.to_str()?;
+            // Migration modules are `m<date>_<time>_<name>`; `lib.rs` and any
+            // helper module are not.
+            let is_migration = path.extension().is_some_and(|ext| ext == "rs")
+                && stem.starts_with('m')
+                && stem[1..].starts_with(|c: char| c.is_ascii_digit());
+            is_migration.then(|| stem.to_string())
+        })
+        .filter(|module| {
+            !migrator.contains(&format!("mod {module};"))
+                || !migrator.contains(&format!("Box::new({module}::Migration)"))
+        })
+        .collect::<Vec<_>>();
+
+    if unregistered.is_empty() {
+        return Ok(());
+    }
+
+    unregistered.sort();
+    let list = unregistered
+        .iter()
+        .map(|module| format!("  {module}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Err(Error::Message(format!(
+        "these migrations exist but are not registered in {MIGRATOR}, so they will never \
+         run:\n{list}\n\nEach one needs both lines:\n  mod <migration>;\n  \
+         Box::new(<migration>::Migration),\n\nThe generator injects the second above the \
+         `{MIGRATOR_ANCHOR}` comment in `migrations()`. If that comment is gone, add it back \
+         — without it the injection silently does nothing and the table is never created."
+    )))
 }
 
 fn render_template(rrgen: &RRgen, template: &Path, vars: &Value) -> Result<GenerateResults> {
@@ -517,7 +480,7 @@ pub fn copy_template(path: &Path, to: &Path) -> Result<Vec<PathBuf>> {
                 return Err(Error::Message(format!(
                     "could not get parent folder of {}",
                     copy_to.display()
-                )))
+                )));
             }
         }
 
@@ -597,128 +560,6 @@ mod tests {
                 "Content mismatch in file: {copy_file_path:?}"
             );
         }
-    }
-
-    fn test_mapping() -> Mappings {
-        Mappings {
-            field_types: vec![
-                FieldType {
-                    name: "array".to_string(),
-                    rust: RustType::Map(HashMap::from([
-                        ("string".to_string(), "Vec<String>".to_string()),
-                        ("chat".to_string(), "Vec<String>".to_string()),
-                        ("int".to_string(), "Vec<i32>".to_string()),
-                    ])),
-                    schema: "array".to_string(),
-                    col_type: "array_null".to_string(),
-                    arity: 1,
-                },
-                FieldType {
-                    name: "string^".to_string(),
-                    rust: RustType::String("String".to_string()),
-                    schema: "string_uniq".to_string(),
-                    col_type: "StringUniq".to_string(),
-                    arity: 0,
-                },
-            ],
-        }
-    }
-
-    #[test]
-    fn can_get_all_names_from_mapping() {
-        let mapping = test_mapping();
-        assert_eq!(
-            mapping.all_names(),
-            Vec::from([&"array".to_string(), &"string^".to_string()])
-        );
-    }
-
-    #[test]
-    fn can_get_col_type_arity_from_mapping() {
-        let mapping = test_mapping();
-
-        assert_eq!(mapping.col_type_arity("array").expect("Get array arity"), 1);
-        assert_eq!(
-            mapping
-                .col_type_arity("string^")
-                .expect("Get string^ arity"),
-            0
-        );
-
-        assert!(mapping.col_type_arity("unknown").is_err());
-    }
-
-    #[test]
-    fn can_get_col_type_field_from_mapping() {
-        let mapping = test_mapping();
-
-        assert_eq!(
-            mapping.col_type_field("array").expect("Get array field"),
-            "array_null"
-        );
-
-        assert!(mapping.col_type_field("unknown").is_err());
-    }
-
-    #[test]
-    fn can_get_schema_field_from_mapping() {
-        let mapping = test_mapping();
-
-        assert_eq!(
-            mapping.schema_field("string^").expect("Get string^ schema"),
-            "string_uniq"
-        );
-
-        assert!(mapping.schema_field("unknown").is_err());
-    }
-
-    #[test]
-    fn can_get_rust_field_from_mapping() {
-        let mapping = test_mapping();
-
-        assert_eq!(
-            mapping
-                .rust_field("string^")
-                .expect("Get string^ rust field"),
-            "String"
-        );
-
-        assert!(mapping.rust_field("array").is_err());
-
-        assert!(mapping.rust_field("unknown").is_err(),);
-    }
-
-    #[test]
-    fn can_get_rust_field_kind_from_mapping() {
-        let mapping = test_mapping();
-
-        assert!(mapping.rust_field_kind("string^").is_ok());
-
-        assert!(mapping.rust_field_kind("unknown").is_err(),);
-    }
-
-    #[test]
-    fn can_get_rust_field_with_params_from_mapping() {
-        let mapping = test_mapping();
-
-        assert_eq!(
-            mapping
-                .rust_field_with_params("string^", &vec!["string".to_string()])
-                .expect("Get string^ rust field"),
-            "String"
-        );
-
-        assert_eq!(
-            mapping
-                .rust_field_with_params("array", &vec!["string".to_string()])
-                .expect("Get string^ rust field"),
-            "Vec<String>"
-        );
-        assert!(mapping
-            .rust_field_with_params("array", &vec!["unknown".to_string()])
-            .is_err());
-
-        assert!(mapping.rust_field_with_params("unknown", &vec![]).is_err());
     }
 
     #[test]

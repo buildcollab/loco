@@ -31,7 +31,7 @@ pub struct DbStore {
     /// The database connection (from `AppContext::db`).
     pub db: DatabaseConnection,
     /// The conversation this store reads and writes.
-    pub conversation_id: i32,
+    pub conversation_id: i64,
     /// The run whose messages this store writes; stamped on each new message.
     pub run_id: Option<String>,
 }
@@ -55,7 +55,7 @@ fn is_empty_streaming(m: &messages::Model) -> bool {
 impl DbStore {
     /// Build a store bound to `conversation_id` on `db`.
     #[must_use]
-    pub fn new(db: DatabaseConnection, conversation_id: i32) -> Self {
+    pub fn new(db: DatabaseConnection, conversation_id: i64) -> Self {
         Self {
             db,
             conversation_id,
@@ -242,7 +242,7 @@ pub struct DbArtifactStore {
     /// The database connection (from `AppContext::db`).
     pub db: DatabaseConnection,
     /// The conversation these artifacts belong to.
-    pub conversation_id: i32,
+    pub conversation_id: i64,
     /// The task whose run is producing artifacts; stamped on each new one.
     pub task_id: Option<String>,
 }
@@ -250,7 +250,7 @@ pub struct DbArtifactStore {
 impl DbArtifactStore {
     /// Build a store bound to `conversation_id` on `db`.
     #[must_use]
-    pub fn new(db: DatabaseConnection, conversation_id: i32) -> Self {
+    pub fn new(db: DatabaseConnection, conversation_id: i64) -> Self {
         Self {
             db,
             conversation_id,
@@ -374,7 +374,7 @@ impl ArtifactStore for DbArtifactStore {
 pub struct DbMemoryStore {
     db: DatabaseConnection,
     scope: Option<Value>,
-    conversation_id: Option<i32>,
+    conversation_id: Option<i64>,
     embedder: Arc<dyn Embedder>,
     /// Safety cap on candidate rows loaded for in-process ranking.
     candidate_cap: u64,
@@ -386,7 +386,7 @@ impl DbMemoryStore {
     pub fn new(
         db: DatabaseConnection,
         scope: Option<Value>,
-        conversation_id: Option<i32>,
+        conversation_id: Option<i64>,
         embedder: Arc<dyn Embedder>,
     ) -> Self {
         Self {
@@ -419,7 +419,7 @@ impl DbMemoryStore {
 /// flexibility a [`ScopeResolver`](super::scope::ScopeResolver) gets for
 /// conversations. Containment is Postgres-only, so other backends keep exact
 /// equality.
-fn memory_visibility(scope: Option<&Value>, conversation_id: Option<i32>, pg: bool) -> Condition {
+fn memory_visibility(scope: Option<&Value>, conversation_id: Option<i64>, pg: bool) -> Condition {
     let scope_cond = match scope {
         Some(s) => {
             let tenant = if pg {

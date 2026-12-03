@@ -121,10 +121,10 @@ impl super::runtime::ToolExecutor for Offered {
 /// executor so the HTTP and headless paths seed identically — callers hand the
 /// message on [`RunArgs::input`] and never touch the store themselves.
 async fn seed_turn(store: &DbStore, input: &RunAgentInput) -> Result<()> {
-    if input.resume.is_empty() {
-        if let Some(text) = &input.message {
-            store.append_user_message(text).await?;
-        }
+    if input.resume.is_empty()
+        && let Some(text) = &input.message
+    {
+        store.append_user_message(text).await?;
     }
     Ok(())
 }
@@ -357,12 +357,12 @@ async fn drive(
 
     // Auto-title a fresh conversation from its first user message (cheap
     // heuristic — no extra model call).
-    if conversation.title.is_none() {
-        if let Some(msg) = &args.input.message {
-            let title: String = msg.trim().chars().take(60).collect();
-            if !title.is_empty() {
-                let _ = service::set_title(&ctx.db, conversation.id, &title).await;
-            }
+    if conversation.title.is_none()
+        && let Some(msg) = &args.input.message
+    {
+        let title: String = msg.trim().chars().take(60).collect();
+        if !title.is_empty() {
+            let _ = service::set_title(&ctx.db, conversation.id, &title).await;
         }
     }
 
@@ -489,7 +489,7 @@ pub fn spawn_inline(
 pub async fn dispatch_run(
     ctx: &AppContext,
     registry: &Arc<AgentRegistry>,
-    conversation_id: i32,
+    conversation_id: i64,
     args: RunArgs,
 ) -> Result<()> {
     dispatch(ctx, registry, conversation_id, args, Executor::Configured)
@@ -511,7 +511,7 @@ enum Executor {
 async fn dispatch(
     ctx: &AppContext,
     registry: &Arc<AgentRegistry>,
-    conversation_id: i32,
+    conversation_id: i64,
     args: RunArgs,
     executor: Executor,
 ) -> Result<Option<CancellationToken>> {
@@ -522,10 +522,10 @@ async fn dispatch(
     // Refuse while the conversation's current run is live. This comes before
     // the task is opened: re-posting a live run's own id must not reset it.
     let holder = conversation.active_run_id.clone();
-    if let Some(current) = &holder {
-        if !task::expire_if_stale(&ctx.db, current).await? {
-            return Err(run_in_progress());
-        }
+    if let Some(current) = &holder
+        && !task::expire_if_stale(&ctx.db, current).await?
+    {
+        return Err(run_in_progress());
     }
     // A run id names one run. Once that run has settled the id is spent: a
     // settled task is never restarted.
@@ -544,20 +544,20 @@ async fn dispatch(
     // Answering an interrupt is consent on someone's behalf: only a principal
     // the agent accepts may give it. Checked before the paused run is closed,
     // so a refused answer leaves it waiting for the right person.
-    if !args.input.resume.is_empty() {
-        if let Some(paused) = task::paused(&ctx.db, conversation.id).await? {
-            let allowed = registry
-                .get(&conversation.agent_id)
-                .is_none_or(|agent| agent.may_answer(paused.subject.as_deref(), &args.principal));
-            if !allowed {
-                return Err(Error::CustomError(
-                    axum::http::StatusCode::FORBIDDEN,
-                    crate::controller::ErrorDetail::new(
-                        "not_your_run",
-                        "only the person who started this run may answer it",
-                    ),
-                ));
-            }
+    if !args.input.resume.is_empty()
+        && let Some(paused) = task::paused(&ctx.db, conversation.id).await?
+    {
+        let allowed = registry
+            .get(&conversation.agent_id)
+            .is_none_or(|agent| agent.may_answer(paused.subject.as_deref(), &args.principal));
+        if !allowed {
+            return Err(Error::CustomError(
+                axum::http::StatusCode::FORBIDDEN,
+                crate::controller::ErrorDetail::new(
+                    "not_your_run",
+                    "only the person who started this run may answer it",
+                ),
+            ));
         }
     }
     task::submit(
@@ -683,7 +683,7 @@ pub struct StartedRun {
     /// The run id.
     pub run_id: String,
     /// Numeric id of the opened conversation.
-    pub conversation_id: i32,
+    pub conversation_id: i64,
 }
 
 /// Start an agent run with **no HTTP request and no client attached** — from a
@@ -948,7 +948,7 @@ pub(crate) mod tests {
             &[
                 ("id", ColType::PkAuto),
                 ("pid", ColType::UuidUniq),
-                ("conversation_id", ColType::IntegerNull),
+                ("conversation_id", ColType::BigIntegerNull),
                 ("role", ColType::String),
                 ("content", ColType::TextNull),
                 ("parts", ColType::JsonBinaryNull),
@@ -1098,7 +1098,7 @@ pub(crate) mod tests {
             (
                 "messages",
                 vec![
-                    ("conversation_id", ColType::Integer),
+                    ("conversation_id", ColType::BigInteger),
                     ("role", ColType::String),
                     ("content", ColType::TextNull),
                     ("parts", ColType::JsonBinaryNull),
@@ -1112,7 +1112,7 @@ pub(crate) mod tests {
             (
                 "tool_calls",
                 vec![
-                    ("message_id", ColType::Integer),
+                    ("message_id", ColType::BigInteger),
                     ("tool_call_id", ColType::String),
                     ("name", ColType::String),
                     ("arguments", ColType::JsonBinaryNull),
@@ -1124,8 +1124,8 @@ pub(crate) mod tests {
             (
                 "context_items",
                 vec![
-                    ("conversation_id", ColType::Integer),
-                    ("message_id", ColType::IntegerNull),
+                    ("conversation_id", ColType::BigInteger),
+                    ("message_id", ColType::BigIntegerNull),
                     ("kind", ColType::String),
                     ("name", ColType::String),
                     ("reference", ColType::StringNull),
@@ -1136,7 +1136,7 @@ pub(crate) mod tests {
             (
                 "artifacts",
                 vec![
-                    ("conversation_id", ColType::Integer),
+                    ("conversation_id", ColType::BigInteger),
                     ("name", ColType::String),
                     ("kind", ColType::StringNull),
                     ("content", ColType::TextNull),
@@ -1151,7 +1151,7 @@ pub(crate) mod tests {
                 "memories",
                 vec![
                     ("scope", ColType::JsonBinaryNull),
-                    ("conversation_id", ColType::IntegerNull),
+                    ("conversation_id", ColType::BigIntegerNull),
                     ("kind", ColType::StringNull),
                     ("content", ColType::Text),
                     ("embedding", ColType::JsonBinaryNull),
@@ -1162,7 +1162,7 @@ pub(crate) mod tests {
                 "agent_runs",
                 vec![
                     ("run_id", ColType::StringUniq),
-                    ("conversation_id", ColType::IntegerNull),
+                    ("conversation_id", ColType::BigIntegerNull),
                     ("status", ColType::String),
                     ("cancel_requested", ColType::BooleanWithDefault(false)),
                     ("last_seq", ColType::BigIntegerWithDefault(0)),
@@ -1246,7 +1246,7 @@ pub(crate) mod tests {
         names
     }
 
-    async fn active_run(ctx: &AppContext, id: i32) -> Option<String> {
+    async fn active_run(ctx: &AppContext, id: i64) -> Option<String> {
         conversations::Entity::find_by_id(id)
             .one(&ctx.db)
             .await

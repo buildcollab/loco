@@ -1,45 +1,35 @@
-//! HTTP request metrics helper.
+//! HTTP request metrics.
 //!
-//! A small, dependency-free collector for HTTP request metrics, exposed as an
-//! Axum middleware plus a Prometheus renderer for
-//! [`Hooks::metrics`](crate::app::Hooks::metrics). It records, labeled by
-//! request method, matched route path, and response status:
+//! An Axum middleware ([`track_requests`]) records, into the
+//! [metrics registry](crate::metrics::registry):
 //!
-//! - `loco_http_requests_total` — a counter of handled requests.
-//! - `loco_http_request_duration_seconds` — a latency histogram
-//!   (`_bucket` / `_sum` / `_count`).
-//! - `loco_http_requests_in_flight` — a gauge of requests currently being
-//!   served.
+//! - `loco_http_requests_total{method,path,status}` — a counter of handled
+//!   requests.
+//! - `loco_http_request_duration_seconds{method,path}` — a latency histogram.
+//!   It has no `status` label: a per-status histogram multiplies series by the
+//!   number of status codes seen on every route.
+//! - `loco_http_requests_in_flight` — requests currently being served.
 //!
-//! The route label uses Axum's [`MatchedPath`] (the route *template*, e.g.
-//! `/users/{id}`) when available, keeping label cardinality bounded rather than
-//! exploding on every concrete URL.
+//! `path` is Axum's [`MatchedPath`], the route *template* (`/users/{id}`). A
+//! request that matched no route (a 404, a static-asset miss, a scanner probing
+//! `/wp-login.php`) is labelled with the fixed value [`UNMATCHED`], never with
+//! the raw URI path, so the label set is bounded by the routes the app declares
+//! and cannot be inflated by a client. The `method` label is likewise bounded:
+//! methods other than the nine standard ones become `OTHER`.
 //!
 //! # Usage
 //!
-//! Install the collector and middleware in your `Hooks::after_routes`, and
-//! render it from `Hooks::metrics`:
+//! Nothing to do: with `server.monitoring.http_metrics: true` (the default)
+//! Loco installs the middleware as the outermost layer when it builds the
+//! router, and `/_metrics` renders the series.
 //!
-//! ```rust,ignore
-//! async fn after_routes(router: AxumRouter, ctx: &AppContext) -> Result<AxumRouter> {
-//!     let http = loco_rs::metrics::http::HttpMetrics::install(ctx);
-//!     Ok(router.layer(axum::middleware::from_fn_with_state(
-//!         http,
-//!         loco_rs::metrics::http::track,
-//!     )))
-//! }
-//!
-//! fn metrics(ctx: &AppContext) -> String {
-//!     loco_rs::metrics::http::render(ctx)
-//! }
-//! ```
+//! [`HttpMetrics`], [`track`] and [`render`] are kept for apps that installed
+//! the collector by hand before this was automatic. They still work, and a
+//! request is never counted twice when both are present.
 
 use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::{Duration, Instant},
+    sync::{Arc, LazyLock},
+    time::Instant,
 };
 
 use axum::{
@@ -47,73 +37,89 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use dashmap::DashMap;
 
-use crate::{app::AppContext, metrics::escape_label};
+use crate::{
+    app::AppContext,
+    metrics::registry::{registry, Counter, Gauge, Histogram, BUCKETS_SHORT},
+};
 
-/// Upper bounds (in seconds) for the request-duration histogram buckets.
-///
-/// Matches the Prometheus client default buckets.
-const BUCKETS: [f64; 11] = [
-    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
-];
+/// `path` label of a request that matched no route.
+pub const UNMATCHED: &str = "unmatched";
 
-/// Accumulated stats for a single `(method, path, status)` label set.
-struct Series {
-    /// One counter per histogram bucket, plus a final `+Inf` slot.
-    buckets: [AtomicU64; BUCKETS.len() + 1],
-    /// Total number of observations (equals the `+Inf` cumulative count).
-    count: AtomicU64,
-    /// Sum of observed durations, in nanoseconds.
-    sum_nanos: AtomicU64,
+static REQUESTS: LazyLock<Arc<Counter>> = LazyLock::new(|| {
+    registry().counter(
+        "loco_http_requests_total",
+        "Total number of HTTP requests handled.",
+        &["method", "path", "status"],
+    )
+});
+
+static DURATION: LazyLock<Arc<Histogram>> = LazyLock::new(|| {
+    registry().histogram(
+        "loco_http_request_duration_seconds",
+        "HTTP request latencies in seconds.",
+        &["method", "path"],
+        BUCKETS_SHORT,
+    )
+});
+
+static IN_FLIGHT: LazyLock<Arc<Gauge>> = LazyLock::new(|| {
+    registry().gauge(
+        "loco_http_requests_in_flight",
+        "Number of HTTP requests currently being served.",
+        &[],
+    )
+});
+
+/// Register the HTTP families so they are rendered before the first request.
+pub(crate) fn register() {
+    LazyLock::force(&REQUESTS);
+    LazyLock::force(&DURATION);
+    LazyLock::force(&IN_FLIGHT);
 }
 
-impl Series {
-    fn new() -> Self {
-        Self {
-            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            count: AtomicU64::new(0),
-            sum_nanos: AtomicU64::new(0),
-        }
-    }
+/// Marker placed in the request extensions by the first tracking layer, so a
+/// second one (an app that also installed [`track`] by hand) passes through.
+#[derive(Clone, Copy)]
+struct Tracked;
 
-    fn observe(&self, elapsed: Duration) {
-        let seconds = elapsed.as_secs_f64();
-        let idx = BUCKETS
-            .iter()
-            .position(|bound| seconds <= *bound)
-            .unwrap_or(BUCKETS.len());
-        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        // Saturating cast: only overflows for durations of hundreds of years.
-        self.sum_nanos.fetch_add(
-            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+/// Bounded `method` label.
+fn method_label(method: &axum::http::Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "PATCH" => "PATCH",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "CONNECT" => "CONNECT",
+        _ => "OTHER",
     }
 }
 
-/// Collector for HTTP request metrics.
-///
-/// Create and register one with [`HttpMetrics::install`], attach [`track`] as
-/// middleware, and expose it via [`render`].
+/// Record a single completed request.
+pub fn record(method: &str, path: &str, status: u16, elapsed: std::time::Duration) {
+    REQUESTS.inc(&[method, path, &status.to_string()]);
+    DURATION.observe_duration(elapsed, &[method, path]);
+}
+
+/// Collector handle kept for source compatibility. All state lives in the
+/// process-wide registry.
 #[derive(Default)]
-pub struct HttpMetrics {
-    series: DashMap<(String, String, u16), Series>,
-    in_flight: AtomicU64,
-}
+pub struct HttpMetrics;
 
 impl HttpMetrics {
-    /// Create a new, empty collector.
+    /// Create a handle.
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+        register();
+        Arc::new(Self)
     }
 
-    /// Create a collector and store it (as `Arc<HttpMetrics>`) in the
-    /// application [`SharedStore`](crate::app::SharedStore) so it can later be
-    /// rendered with [`render`]. Returns the `Arc` to attach the [`track`]
-    /// middleware with.
+    /// Create a handle and store it in the application
+    /// [`SharedStore`](crate::app::SharedStore).
     #[must_use]
     pub fn install(ctx: &AppContext) -> Arc<Self> {
         let collector = Self::new();
@@ -122,165 +128,184 @@ impl HttpMetrics {
     }
 
     /// Record a single completed request.
-    pub fn record(&self, method: &str, path: &str, status: u16, elapsed: Duration) {
-        self.series
-            .entry((method.to_owned(), path.to_owned(), status))
-            .or_insert_with(Series::new)
-            .observe(elapsed);
+    pub fn record(&self, method: &str, path: &str, status: u16, elapsed: std::time::Duration) {
+        record(method, path, status, elapsed);
     }
 
-    /// Render the collected metrics in Prometheus text exposition format.
+    /// Render the HTTP families in Prometheus text format.
     #[must_use]
     pub fn render(&self) -> String {
-        use std::fmt::Write;
-
-        let mut out = String::new();
-
-        let _ = writeln!(
-            out,
-            "# HELP loco_http_requests_total Total number of HTTP requests handled."
-        );
-        let _ = writeln!(out, "# TYPE loco_http_requests_total counter");
-        for entry in &self.series {
-            let (method, path, status) = entry.key();
-            let _ = writeln!(
-                out,
-                "loco_http_requests_total{{method=\"{}\",path=\"{}\",status=\"{}\"}} {}",
-                escape_label(method),
-                escape_label(path),
-                status,
-                entry.count.load(Ordering::Relaxed),
-            );
-        }
-
-        let _ = writeln!(
-            out,
-            "# HELP loco_http_request_duration_seconds HTTP request latencies in seconds."
-        );
-        let _ = writeln!(out, "# TYPE loco_http_request_duration_seconds histogram");
-        for entry in &self.series {
-            let (method, path, status) = entry.key();
-            let labels = format!(
-                "method=\"{}\",path=\"{}\",status=\"{}\"",
-                escape_label(method),
-                escape_label(path),
-                status,
-            );
-
-            let mut cumulative = 0u64;
-            for (i, bound) in BUCKETS.iter().enumerate() {
-                cumulative += entry.buckets[i].load(Ordering::Relaxed);
-                let _ = writeln!(
-                    out,
-                    "loco_http_request_duration_seconds_bucket{{{labels},le=\"{bound}\"}} {cumulative}"
-                );
-            }
-            cumulative += entry.buckets[BUCKETS.len()].load(Ordering::Relaxed);
-            let _ = writeln!(
-                out,
-                "loco_http_request_duration_seconds_bucket{{{labels},le=\"+Inf\"}} {cumulative}"
-            );
-            #[allow(clippy::cast_precision_loss)]
-            let sum_seconds = entry.sum_nanos.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
-            let _ = writeln!(
-                out,
-                "loco_http_request_duration_seconds_sum{{{labels}}} {sum_seconds}"
-            );
-            let _ = writeln!(
-                out,
-                "loco_http_request_duration_seconds_count{{{labels}}} {}",
-                entry.count.load(Ordering::Relaxed),
-            );
-        }
-
-        let _ = writeln!(
-            out,
-            "# HELP loco_http_requests_in_flight Number of HTTP requests currently being served."
-        );
-        let _ = writeln!(out, "# TYPE loco_http_requests_in_flight gauge");
-        let _ = writeln!(
-            out,
-            "loco_http_requests_in_flight {}",
-            self.in_flight.load(Ordering::Relaxed)
-        );
-
-        out
+        render_http()
     }
 }
 
-/// Axum middleware that records request metrics into the [`HttpMetrics`]
-/// collector supplied as state.
-///
-/// Attach it with
-/// `router.layer(axum::middleware::from_fn_with_state(collector, track))`.
-pub async fn track(State(metrics): State<Arc<HttpMetrics>>, req: Request, next: Next) -> Response {
-    metrics.in_flight.fetch_add(1, Ordering::Relaxed);
+fn render_http() -> String {
+    // The registry renders every family together; keep only the HTTP ones.
+    crate::metrics::filter_families(&registry().render(), |name| name.starts_with("loco_http_"))
+}
 
-    let method = req.method().as_str().to_owned();
-    let path = req.extensions().get::<MatchedPath>().map_or_else(
-        || req.uri().path().to_owned(),
-        |matched| matched.as_str().to_owned(),
-    );
+/// Axum middleware recording request metrics. Loco installs it automatically;
+/// see the [module docs](self).
+pub async fn track_requests(req: Request, next: Next) -> Response {
+    if req.extensions().get::<Tracked>().is_some() {
+        return next.run(req).await;
+    }
+    let mut req = req;
+    req.extensions_mut().insert(Tracked);
+
+    IN_FLIGHT.inc(&[]);
+    // Dropped on completion and on cancellation (client disconnect), so the
+    // gauge cannot leak upwards.
+    let _guard = InFlight;
+
+    let method = method_label(req.method());
+    let path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or(UNMATCHED, MatchedPath::as_str)
+        .to_owned();
 
     let start = Instant::now();
     let response = next.run(req).await;
-    let elapsed = start.elapsed();
-
-    metrics.record(&method, &path, response.status().as_u16(), elapsed);
-    metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
-
+    record(method, &path, response.status().as_u16(), start.elapsed());
     response
 }
 
-/// Render the [`HttpMetrics`] previously registered with [`HttpMetrics::install`]
-/// from the application shared store. Returns an empty string if none was
-/// installed.
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.dec(&[]);
+    }
+}
+
+/// Axum middleware recording request metrics, for apps that install the
+/// collector by hand with
+/// `axum::middleware::from_fn_with_state(HttpMetrics::install(ctx), track)`.
+pub async fn track(State(_metrics): State<Arc<HttpMetrics>>, req: Request, next: Next) -> Response {
+    track_requests(req, next).await
+}
+
+/// The HTTP families, for apps that still call this from the metrics hook.
+///
+/// [`Hooks::metrics`](crate::app::Hooks::metrics) output is merged into
+/// `/_metrics`, which renders them
+/// itself, and drops duplicate families from the hook's output, so this is
+/// harmless but no longer needed.
 #[must_use]
-pub fn render(ctx: &AppContext) -> String {
-    ctx.shared_store
-        .get_ref::<Arc<HttpMetrics>>()
-        .map(|collector| collector.render())
-        .unwrap_or_default()
+#[deprecated(note = "rendered automatically on /_metrics; remove the call")]
+pub fn render(_ctx: &AppContext) -> String {
+    render_http()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{track, HttpMetrics};
+    use super::{track, track_requests, HttpMetrics, REQUESTS, UNMATCHED};
+    use crate::metrics::registry::registry;
     use axum::{routing::get, Router};
-    use std::sync::Arc;
     use tower::ServiceExt;
+
+    async fn get_status(app: &Router, uri: &str) -> u16 {
+        let req = axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status().as_u16()
+    }
 
     #[tokio::test]
     async fn records_requests_and_renders() {
-        let collector = HttpMetrics::new();
-
         let app: Router = Router::new()
-            .route("/hello/{name}", get(|| async { "hi" }))
-            .layer(axum::middleware::from_fn_with_state(
-                collector.clone(),
-                track,
-            ));
+            .route("/http-test-a/{name}", get(|| async { "hi" }))
+            .layer(axum::middleware::from_fn(track_requests));
 
-        for _ in 0..3 {
-            let req = axum::http::Request::builder()
-                .uri("/hello/loco")
-                .body(axum::body::Body::empty())
-                .unwrap();
-            let res = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(res.status(), 200);
+        for i in 0..3 {
+            assert_eq!(
+                get_status(&app, &format!("/http-test-a/loco{i}")).await,
+                200
+            );
         }
 
-        let out = Arc::clone(&collector).render();
-
+        let out = registry().render();
         // Counter uses the matched route template, not the concrete path.
         assert!(out.contains(
-            "loco_http_requests_total{method=\"GET\",path=\"/hello/{name}\",status=\"200\"} 3"
+            "loco_http_requests_total{method=\"GET\",path=\"/http-test-a/{name}\",status=\"200\"} 3"
         ));
-        // Histogram series is present.
-        assert!(out.contains("loco_http_request_duration_seconds_bucket{"));
-        assert!(out.contains("le=\"+Inf\"} 3"));
-        assert!(out.contains("loco_http_request_duration_seconds_count{method=\"GET\",path=\"/hello/{name}\",status=\"200\"} 3"));
-        // In-flight returns to zero once requests complete.
-        assert!(out.contains("loco_http_requests_in_flight 0"));
+        // The latency histogram has method and path, but no status.
+        assert!(out.contains(
+            "loco_http_request_duration_seconds_count{method=\"GET\",path=\"/http-test-a/{name}\"} 3"
+        ));
+        assert!(out.contains(
+            "loco_http_request_duration_seconds_bucket{method=\"GET\",path=\"/http-test-a/{name}\",le=\"+Inf\"} 3"
+        ));
+        assert!(!out.contains("loco_http_request_duration_seconds_count{method=\"GET\",path=\"/http-test-a/{name}\",status"));
+        // In-flight is a gauge that is still present once requests complete.
+        assert!(out.contains("# TYPE loco_http_requests_in_flight gauge"));
+    }
+
+    #[tokio::test]
+    async fn unmatched_requests_share_one_series() {
+        let app: Router = Router::new()
+            .route("/known", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(track_requests));
+
+        let before = REQUESTS.get(&["GET", UNMATCHED, "404"]);
+        for i in 0..100 {
+            // Distinct, attacker-style URLs.
+            let uri = format!("/cardinality-probe-{i}/{}.php", i * 7919);
+            assert_eq!(get_status(&app, &uri).await, 404);
+        }
+        assert_eq!(REQUESTS.get(&["GET", UNMATCHED, "404"]) - before, 100);
+
+        let out = registry().render();
+        assert!(
+            !out.contains("cardinality-probe"),
+            "raw path leaked into labels"
+        );
+        // Exactly one series for GET + unmatched + 404, across both families.
+        let series = out
+            .lines()
+            .filter(|l| {
+                l.starts_with(
+                    "loco_http_requests_total{method=\"GET\",path=\"unmatched\",status=\"404\"}",
+                )
+            })
+            .count();
+        assert_eq!(series, 1);
+        let hist = out
+            .lines()
+            .filter(|l| {
+                l.starts_with(
+                    "loco_http_request_duration_seconds_count{method=\"GET\",path=\"unmatched\"}",
+                )
+            })
+            .count();
+        assert_eq!(hist, 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_methods_are_folded() {
+        let app: Router = Router::new()
+            .route("/known", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(track_requests));
+        let req = axum::http::Request::builder()
+            .method("PURGE-ME-NOW")
+            .uri("/known")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let _ = app.oneshot(req).await.unwrap();
+        assert!(registry().render().contains("method=\"OTHER\""));
+        assert!(!registry().render().contains("PURGE-ME-NOW"));
+    }
+
+    #[tokio::test]
+    async fn hand_installed_layer_does_not_double_count() {
+        let collector = HttpMetrics::new();
+        let app: Router = Router::new()
+            .route("/http-test-b", get(|| async { "hi" }))
+            .layer(axum::middleware::from_fn_with_state(collector, track))
+            .layer(axum::middleware::from_fn(track_requests));
+        assert_eq!(get_status(&app, "/http-test-b").await, 200);
+        assert_eq!(REQUESTS.get(&["GET", "/http-test-b", "200"]), 1);
     }
 }

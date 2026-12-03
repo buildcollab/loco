@@ -1,40 +1,47 @@
 use super::{AppInfo, GenerateResults, Result};
-use crate as gen;
-use rrgen::RRgen;
+use crate as r#gen;
+use crate::RRgen;
 use serde_json::json;
 use std::path::Path;
 
+/// Loco 1.0 ships a single controller flavor (JSON API). `actions` names the
+/// handlers to stub out in the generated controller.
+///
+/// `auth` adds an `auth::JWT` extractor to every generated handler. A bare
+/// controller is public by default — it has nothing to protect until you write
+/// the body — so this is opt-in (`--auth`), the mirror of the scaffold's
+/// opt-out `--no-auth`.
 pub fn generate(
     rrgen: &RRgen,
     name: &str,
     actions: &[String],
-    kind: &gen::ScaffoldKind,
+    auth: bool,
     appinfo: &AppInfo,
 ) -> Result<GenerateResults> {
-    let vars = json!({"name": name, "actions": actions, "pkg_name": appinfo.app_name});
-    match kind {
-        gen::ScaffoldKind::Api => gen::render_template(rrgen, Path::new("controller/api"), &vars),
-        gen::ScaffoldKind::Html => {
-            let mut gen_result =
-                gen::render_template(rrgen, Path::new("controller/html/controller.t"), &vars)?;
-            for action in actions {
-                let vars = json!({"name": name, "action": action, "pkg_name": appinfo.app_name});
-                let res = gen::render_template(rrgen, Path::new("controller/html/view.t"), &vars)?;
-                gen_result.rrgen.extend(res.rrgen);
-                gen_result.local_templates.extend(res.local_templates);
-            }
-            Ok(gen_result)
-        }
-        gen::ScaffoldKind::Htmx => {
-            let mut gen_result =
-                gen::render_template(rrgen, Path::new("controller/htmx/controller.t"), &vars)?;
-            for action in actions {
-                let vars = json!({"name": name, "action": action, "pkg_name": appinfo.app_name});
-                let res = gen::render_template(rrgen, Path::new("controller/htmx/view.t"), &vars)?;
-                gen_result.rrgen.extend(res.rrgen);
-                gen_result.local_templates.extend(res.local_templates);
-            }
-            Ok(gen_result)
-        }
+    let actions = actions
+        .iter()
+        .map(|action| json!({"name": action, "verb": verb_for(action)}))
+        .collect::<Vec<_>>();
+    let vars =
+        json!({"name": name, "actions": actions, "auth": auth, "pkg_name": appinfo.app_name});
+    r#gen::render_template(rrgen, Path::new("controller/api"), &vars)
+}
+
+/// The HTTP method a reader expects an action to answer on.
+///
+/// Every action used to be wired as `get(..)`, so `loco g controller posts
+/// create delete` produced a `create` you could only reach with a GET — and
+/// the generated test asserted that same shape, so the defect was held in
+/// place by its own coverage.
+///
+/// The names below are Rails' resource verbs, which is the convention people
+/// arrive with. Anything else is a read until the author says otherwise, and
+/// GET is both the safe default and trivial to change by hand.
+fn verb_for(action: &str) -> &'static str {
+    match action {
+        "create" => "post",
+        "update" => "put",
+        "delete" | "destroy" => "delete",
+        _ => "get",
     }
 }

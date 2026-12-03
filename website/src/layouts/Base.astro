@@ -1,0 +1,69 @@
+---
+const {
+  title = 'Loco — the one-person framework for Rust',
+  description = '',
+  image = '/og-image.png',
+  imageAlt = 'Loco — the one-person framework for Rust',
+} = Astro.props;
+// Social crawlers (X, LinkedIn, Slack, Discord, Facebook…) only render a
+// preview card when og:image / twitter:image are present, and they need an
+// ABSOLUTE URL — a site-relative path is ignored. `Astro.site` comes from
+// `site` in astro.config.mjs.
+const imageUrl = new URL(image, Astro.site).href;
+const pageUrl = new URL(Astro.url.pathname, Astro.site).href;
+import '../styles/global.css';
+---
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{title}</title>
+  <meta name="description" content={description} />
+  <link rel="canonical" href={pageUrl} />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Loco" />
+  <meta property="og:url" content={pageUrl} />
+  <meta property="og:title" content={title} />
+  <meta property="og:description" content={description} />
+  <meta property="og:image" content={imageUrl} />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content={imageAlt} />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content={title} />
+  <meta name="twitter:description" content={description} />
+  <meta name="twitter:image" content={imageUrl} />
+  <meta name="twitter:image:alt" content={imageAlt} />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="icon" href="/favicon-32x32.png" />
+  <script is:inline>
+    // Theme restore is best-effort: localStorage can throw (sandboxed
+    // iframes, strict privacy modes), and that must never block the
+    // .js class add below.
+    //
+    // Shares Starlight's own `starlight-theme` localStorage key (see
+    // @astrojs/starlight/components/ThemeProvider.astro) so the theme
+    // picked on a marketing page persists into /docs and vice versa —
+    // both surfaces set `data-theme` on <html>, but without a shared key
+    // the choice wouldn't survive navigation between them. Starlight
+    // stores '' for "auto"; treat that the same as "unset" and fall back
+    // to the prefers-color-scheme rule in tokens.css, same as before.
+    try {
+      const t = localStorage.getItem('starlight-theme');
+      if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+    } catch (e) {}
+    // Gate JS-only styling (e.g. scroll-reveal fade-ups) behind this class so
+    // content is never hidden when JavaScript is unavailable.
+    document.documentElement.classList.add('js');
+  </script>
+</head>
+<body>
+  <slot />
+  <script>
+    import { initGitHubStars } from '../lib/github-stars';
+
+    void initGitHubStars(document);
+  </script>
+</body>
+</html>

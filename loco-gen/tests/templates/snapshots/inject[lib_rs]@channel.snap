@@ -1,0 +1,7 @@
+---
+source: loco-gen/tests/templates/channel.rs
+expression: "fs::read_to_string(src.join(\"lib.rs\")).expect(\"lib.rs\")"
+---
+pub mod app;
+pub mod channels;
+pub mod controllers;

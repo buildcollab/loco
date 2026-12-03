@@ -25,17 +25,23 @@ pub fn test_config() -> Config {
             host: "localhost".to_string(),
             ident: None,
             middlewares: middleware::Config::default(),
+            // buildcollab: monitoring endpoint security
+            monitoring: config::Monitoring::default(),
         },
         #[cfg(feature = "with-db")]
         database: get_database_config(),
         queue: None,
+        #[cfg(feature = "cable")]
         cable: None,
+        #[cfg(feature = "agui")]
         agui: None,
         auth: None,
         workers: config::Workers {
             mode: config::WorkerMode::ForegroundBlocking,
         },
         mailer: None,
+        notifications: None,
+        webhooks: std::collections::BTreeMap::new(),
         initializers: None,
         settings: None,
         scheduler: Some(scheduler::Config {
@@ -61,6 +67,9 @@ pub fn test_config() -> Config {
         // If cache_inmem is not enabled, use null cache
         #[cfg(not(feature = "cache_inmem"))]
         cache: config::CacheConfig::Null,
+        storage: config::StorageConfig::Null,
+        // buildcollab: OTLP trace export
+        telemetry: config::Telemetry::default(),
     }
 }
 
@@ -74,6 +83,7 @@ pub fn get_database_config() -> config::Database {
         connect_timeout: 500,
         idle_timeout: 500,
         acquire_timeout: None,
+        sqlite: crate::config::SqliteConfig::default(),
         auto_migrate: false,
         dangerously_truncate: false,
         dangerously_recreate: false,

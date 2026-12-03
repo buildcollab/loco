@@ -2,7 +2,7 @@
 //!
 //! This middleware applies a timeout to requests processed by the application.
 //! The timeout duration is configurable and defined via the
-//! [`TimeoutRequestMiddleware`] configuration. The middleware ensures that
+//! [`TimeOut`] configuration. The middleware ensures that
 //! requests do not run beyond the specified timeout period, improving the
 //! overall performance and responsiveness of the application.
 //!
@@ -14,7 +14,6 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use axum::Router as AXRouter;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tower_http::timeout::TimeoutLayer;
 
 use crate::{app::AppContext, controller::middleware::MiddlewareLayer, Result};
@@ -31,7 +30,7 @@ pub struct TimeOut {
 
 impl Default for TimeOut {
     fn default() -> Self {
-        serde_json::from_value(json!({})).unwrap()
+        super::defaults()
     }
 }
 

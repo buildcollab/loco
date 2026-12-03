@@ -46,6 +46,8 @@ pub struct PgMqPubSub {
     visibility_timeout_sec: i32,
     batch_size: i32,
     polling_interval: Duration,
+    /// Parent of every subscription's token; cancelled by `shutdown`.
+    shutdown: CancellationToken,
 }
 
 impl PgMqPubSub {
@@ -66,6 +68,7 @@ impl PgMqPubSub {
             visibility_timeout_sec: cfg.visibility_timeout_sec,
             batch_size: cfg.batch_size,
             polling_interval: Duration::from_millis(cfg.polling_interval_ms),
+            shutdown: CancellationToken::new(),
         }))
     }
 
@@ -114,7 +117,7 @@ impl PubSub for PgMqPubSub {
             .execute(&self.pool)
             .await?;
 
-        let cancel = CancellationToken::new();
+        let cancel = self.shutdown.child_token();
         let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
 
         let task = PgMqReader {
@@ -137,6 +140,18 @@ impl PubSub for PgMqPubSub {
                 queue_name,
             },
         ))
+    }
+
+    fn shutdown(&self) {
+        // Each reader task ends and drops its sender; the subscriptions'
+        // drop guards then remove their queues.
+        self.shutdown.cancel();
+    }
+}
+
+impl Drop for PgMqPubSub {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
     }
 }
 
@@ -193,10 +208,10 @@ impl PgMqReader {
 
 fn extract_payload(envelope: &Value) -> Bytes {
     let inner = envelope.get("p").and_then(Value::as_str).unwrap_or("");
-    if let Some(b64_part) = inner.strip_prefix("base64:") {
-        if let Ok(decoded) = b64_decode(b64_part) {
-            return Bytes::from(decoded);
-        }
+    if let Some(b64_part) = inner.strip_prefix("base64:")
+        && let Ok(decoded) = b64_decode(b64_part)
+    {
+        return Bytes::from(decoded);
     }
     Bytes::from(inner.to_owned().into_bytes())
 }

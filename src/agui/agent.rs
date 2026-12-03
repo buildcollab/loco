@@ -63,7 +63,7 @@ pub struct AgentCtx<'a> {
     /// Public id of the conversation (AG-UI `thread_id`).
     pub thread_id: String,
     /// Numeric id of the conversation (for store/artifact scoping).
-    pub conversation_id: i32,
+    pub conversation_id: i64,
     /// Selected conversation mode, if any.
     pub mode: Option<String>,
     /// The authenticated caller.

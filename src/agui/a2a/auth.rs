@@ -40,12 +40,6 @@ pub(crate) fn current() -> Option<Caller> {
     CALLER.try_with(Clone::clone).ok()
 }
 
-/// Run `fut` as `caller`.
-#[cfg(test)]
-pub(crate) async fn as_caller<F: std::future::Future>(caller: Caller, fut: F) -> F::Output {
-    CALLER.scope(caller, fut).await
-}
-
 #[derive(Clone)]
 pub(crate) struct AuthState {
     pub ctx: AppContext,

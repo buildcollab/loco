@@ -8,7 +8,6 @@ use loco_rs::{
     bgworker::{
         Queue},
     boot::{create_app, BootResult, StartMode},
-    cable::ChannelRegistry,
     config::Config,
     controller::AppRoutes,
     db::{self, truncate_table},
@@ -56,17 +55,10 @@ impl Hooks for App {
         Ok(())
     }
 
-    /// Register realtime cable channels. Use `cargo loco generate channel <name>`
-    /// to add a new one — the generator injects a `registry.register(...)` line
-    /// after the marker below.
-    async fn register_channels(_ctx: &AppContext, _registry: &mut ChannelRegistry) -> Result<()> {
-        // channels-inject (do not remove)
-        Ok(())
-    }
-
     #[allow(unused_variables)]
     fn register_tasks(tasks: &mut Tasks) {
         // tasks-inject (do not remove)
-        tasks.register(tasks::user_create::UserCreate); 
+        tasks.register(tasks::user_create::UserCreate);
+        tasks.register(tasks::user_delete::UserDelete); 
     }
 }

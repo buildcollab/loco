@@ -20,10 +20,10 @@ message: |
   lifecycle callbacks in `hooks.rs`.
 injections:
 - into: src/agents/mod.rs
-  after: "// agents-mod-inject (do not remove)"
+  after: "// agents-mod-inject"
   content: "pub mod {{mod_name}};"
 - into: src/agents/mod.rs
-  after: "// agents-register-inject (do not remove)"
+  after: "// agents-register-inject"
   content: "    registry.register({{mod_name}}::{{struct_name}}Agent);"
 ---
 //! The `{{mod_name}}` agent.

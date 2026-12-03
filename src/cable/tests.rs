@@ -107,3 +107,17 @@ async fn end_to_end_publish_via_appcontext() {
         .unwrap();
     assert_eq!(payload.as_ref(), b"hi");
 }
+
+#[tokio::test]
+async fn shutdown_ends_open_subscriptions() {
+    let cable = Cable::new(InMemPubSub::default());
+    let mut sub = cable.subscribe("t").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    cable.shutdown();
+
+    let ended = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("a shut-down cable must end its subscriptions");
+    assert!(ended.is_none());
+}

@@ -1,7 +1,7 @@
 [package]
 name = "xtask"
 version = "0.2.0"
-edition = "2021"
+edition = "2024"
 
 [lib]
 name = "xtask"
@@ -13,14 +13,18 @@ path = "src/bin/main.rs"
 required-features = []
 
 [dependencies]
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.4.7", features = ["derive"] }
 eyre = "0.6"
 duct = { workspace = true }
 cargo_metadata = "0.23"
-requestty = "0.6"
-regex = { version = "1.12" }
+requestty = "0.5.0"
+regex = { version = "1.10.2" }
 thiserror = "2"
+serde_json = { workspace = true }
 tabled = "0.21"
-colored = { version = "3.1" }
+colored = { version = "3.0" }
+# Parses the ```rust blocks in the docs tree (see `docs_syntax`). `full` is
+# required — snippets are whole items and statements, not just expressions.
+syn = { version = "2", features = ["full", "parsing"] }
 
 [dev-dependencies]

@@ -106,7 +106,7 @@ impl A2aTaskStore {
 
 /// A page cursor: the status timestamp (microseconds) and row id of the last
 /// task on the previous page.
-fn parse_token(token: &str) -> Option<(chrono::DateTime<chrono::FixedOffset>, i32)> {
+fn parse_token(token: &str) -> Option<(chrono::DateTime<chrono::FixedOffset>, i64)> {
     let (micros, id) = token.split_once('-')?;
     let at = chrono::DateTime::from_timestamp_micros(micros.parse().ok()?)?;
     Some((at.fixed_offset(), id.parse().ok()?))

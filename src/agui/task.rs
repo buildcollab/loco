@@ -184,7 +184,7 @@ pub struct AgentTask {
     /// The run id — the key for the run's event stream and for [`get`].
     pub id: String,
     /// Numeric id of the conversation the run belongs to.
-    pub conversation_id: Option<i32>,
+    pub conversation_id: Option<i64>,
     /// The agent's registry name.
     pub agent: Option<String>,
     /// The task this run is a segment of. Equal to `id` unless the run answers
@@ -311,7 +311,7 @@ pub struct NewTask {
     /// The run id.
     pub run_id: String,
     /// The conversation the run belongs to.
-    pub conversation_id: Option<i32>,
+    pub conversation_id: Option<i64>,
     /// The agent's registry name.
     pub agent: Option<String>,
     /// Tenancy value (normally the conversation's `scope`).
@@ -342,38 +342,38 @@ async fn find_row(db: &DatabaseConnection, run_id: &str) -> Result<Option<agent_
 pub async fn submit(db: &DatabaseConnection, new: NewTask) -> Result<AgentTask> {
     // A run that answers an interrupt continues the paused run's task.
     let mut task_id = new.run_id.clone();
-    if new.resumes {
-        if let Some(conversation_id) = new.conversation_id {
-            let paused = || {
-                Condition::all()
-                    .add(agent_runs::Column::ConversationId.eq(conversation_id))
-                    .add(agent_runs::Column::Status.eq(TaskState::InputRequired.as_stored()))
-                    .add(agent_runs::Column::RunId.ne(new.run_id.clone()))
-            };
-            if let Some(row) = agent_runs::Entity::find()
-                .filter(paused())
-                .order_by_desc(agent_runs::Column::Id)
-                .one(db)
-                .await?
-            {
-                task_id = row.task_id.unwrap_or(row.run_id);
-            }
-            agent_runs::Entity::update_many()
-                .col_expr(
-                    agent_runs::Column::Status,
-                    Expr::value(TaskState::Completed.as_stored()),
-                )
-                .col_expr(agent_runs::Column::StatusAt, stamp())
-                .col_expr(
-                    agent_runs::Column::ResumedBy,
-                    Expr::value(new.run_id.clone()),
-                )
-                .col_expr(agent_runs::Column::Interrupt, Expr::value(None::<Value>))
-                .col_expr(agent_runs::Column::FinishedAt, stamp())
-                .filter(paused())
-                .exec(db)
-                .await?;
+    if new.resumes
+        && let Some(conversation_id) = new.conversation_id
+    {
+        let paused = || {
+            Condition::all()
+                .add(agent_runs::Column::ConversationId.eq(conversation_id))
+                .add(agent_runs::Column::Status.eq(TaskState::InputRequired.as_stored()))
+                .add(agent_runs::Column::RunId.ne(new.run_id.clone()))
+        };
+        if let Some(row) = agent_runs::Entity::find()
+            .filter(paused())
+            .order_by_desc(agent_runs::Column::Id)
+            .one(db)
+            .await?
+        {
+            task_id = row.task_id.unwrap_or(row.run_id);
         }
+        agent_runs::Entity::update_many()
+            .col_expr(
+                agent_runs::Column::Status,
+                Expr::value(TaskState::Completed.as_stored()),
+            )
+            .col_expr(agent_runs::Column::StatusAt, stamp())
+            .col_expr(
+                agent_runs::Column::ResumedBy,
+                Expr::value(new.run_id.clone()),
+            )
+            .col_expr(agent_runs::Column::Interrupt, Expr::value(None::<Value>))
+            .col_expr(agent_runs::Column::FinishedAt, stamp())
+            .filter(paused())
+            .exec(db)
+            .await?;
     }
 
     let mut am = match find_row(db, &new.run_id).await? {
@@ -413,7 +413,7 @@ pub async fn submit(db: &DatabaseConnection, new: NewTask) -> Result<AgentTask> 
 ///
 /// # Errors
 /// Propagates DB errors.
-pub async fn paused(db: &DatabaseConnection, conversation_id: i32) -> Result<Option<AgentTask>> {
+pub async fn paused(db: &DatabaseConnection, conversation_id: i64) -> Result<Option<AgentTask>> {
     Ok(agent_runs::Entity::find()
         .filter(agent_runs::Column::ConversationId.eq(conversation_id))
         .filter(agent_runs::Column::Status.eq(TaskState::InputRequired.as_stored()))
@@ -450,7 +450,7 @@ pub async fn children(db: &DatabaseConnection, run_id: &str) -> Result<Vec<Agent
 #[derive(Debug, Clone, Default)]
 pub struct TaskFilter {
     /// Only this conversation's tasks.
-    pub conversation_id: Option<i32>,
+    pub conversation_id: Option<i64>,
     /// Only this agent's tasks.
     pub agent: Option<String>,
     /// Only tasks in this state.
@@ -911,7 +911,7 @@ pub(crate) mod tests {
                 ("id", ColType::PkAuto),
                 ("pid", ColType::UuidUniq),
                 ("run_id", ColType::StringUniq),
-                ("conversation_id", ColType::IntegerNull),
+                ("conversation_id", ColType::BigIntegerNull),
                 ("status", ColType::String),
                 ("cancel_requested", ColType::BooleanWithDefault(false)),
                 ("last_seq", ColType::BigIntegerWithDefault(0)),
