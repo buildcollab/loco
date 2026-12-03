@@ -20,7 +20,7 @@ on:
       - "loco-new/base_template/frontend/src/routes.tsx"
 
 env:
-  RUST_TOOLCHAIN: stable
+  RUST_TOOLCHAIN: "1.98"
   TOOLCHAIN_PROFILE: minimal
 
 defaults:

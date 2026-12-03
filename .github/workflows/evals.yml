@@ -31,6 +31,8 @@ jobs:
       - name: Checkout the code
         uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98"
       # The harness drives the installed `loco` binary, which generates from
       # ITS embedded templates — a stale one produces apps that do not match
       # this commit's base_template.
