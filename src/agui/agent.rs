@@ -232,6 +232,24 @@ pub trait Agent: Send + Sync {
         None
     }
 
+    /// [`response_schema`](Agent::response_schema) as JSON text, sent to the
+    /// model as written. Override this one instead when the order of the
+    /// schema's properties matters: models tend to write an answer's fields in
+    /// the order the schema lists them, and a `serde_json::Value` sorts its
+    /// keys. Defaults to `response_schema`, serialized.
+    fn response_schema_text(&self, ctx: &AgentCtx<'_>) -> Option<String> {
+        self.response_schema(ctx).map(|schema| schema.to_string())
+    }
+
+    /// Extra top-level fields sent with each of this agent's model requests,
+    /// as a JSON object — sampling (`{"temperature": 0}`) or provider options
+    /// (OpenRouter `plugins`). Fields the runtime sets itself (`model`,
+    /// `messages`, `tools`, `response_format`, streaming) are not overridden.
+    /// Defaults to none.
+    fn extra_body(&self, _ctx: &AgentCtx<'_>) -> Option<serde_json::Value> {
+        None
+    }
+
     /// An optional planning instruction appended to the system prompt — e.g. a
     /// ReAct "think step by step, then act" directive that makes multi-step data
     /// collation more reliable. Returns `None` (no planner) by default;

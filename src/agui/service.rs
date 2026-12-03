@@ -56,6 +56,28 @@ pub fn provider(ctx: &AppContext, default_model: &str) -> Box<dyn Provider> {
     }
 }
 
+/// [`provider`] for a run of `agent`: under a stub provider, a
+/// [`StubReplies`](super::provider::StubReplies) in `ctx.shared_store` with a
+/// reply for `agent` makes the stub answer with it.
+#[must_use]
+pub fn provider_for_agent(ctx: &AppContext, agent: &str, default_model: &str) -> Box<dyn Provider> {
+    let stub = ctx
+        .config
+        .agui
+        .as_ref()
+        .is_some_and(|cfg| matches!(cfg.provider, ProviderConfig::Stub(_)));
+    if stub {
+        if let Some(reply) = ctx
+            .shared_store
+            .get_ref::<super::provider::StubReplies>()
+            .and_then(|r| r.get(agent).map(str::to_string))
+        {
+            return Box::new(StubProvider::with_reply(reply));
+        }
+    }
+    provider(ctx, default_model)
+}
+
 /// Assemble a system prompt from a base string plus the conversation's mode and
 /// any attached context items.
 ///

@@ -560,6 +560,67 @@ The pieces are available separately: `task::wait(db, run_id, timeout)` blocks
 until a run settles (on any node), and `AgentTask::output::<T>()` parses a
 settled task's result.
 
+#### From a background worker: `execute_job`
+
+`run_job` dispatches its run like any other — with `agui.execution=worker` it
+enqueues a job and waits for a worker to take it. Code that is itself running in
+a background worker should call `worker::execute_job` instead (same arguments):
+it opens the conversation and task the same way, then drives the run **on the
+calling task**, so a worker never sits waiting on a job that only a worker could
+pick up. A run still going after `timeout` is cancelled. It runs on exactly the
+`ctx` it is given, so a caller can hand it a copy with a tenant's API key or a
+different `agui.provider.default_model`.
+
+A job agent usually needs no tools and must never pause for approval: give it an
+`authorizer` whose `hides` returns `true` for every tool, and nothing is offered
+to the model. Register job agents in a registry of their own if they should not
+appear at `GET agents` or be open for conversations.
+
+#### Inputs: images and files
+
+The input is the run's user message. To send more than text, build it with
+`multimodal_content(text, image_urls)` (images, as URLs or data URLs) or
+`content_parts(text, parts)` — any OpenAI-compatible content parts, forwarded to
+the provider as written, e.g. a PDF for OpenRouter:
+
+```rust
+let input = loco_rs::agui::content_parts(
+    "List the rooms on this floor plan.",
+    [json!({ "type": "file", "file": {
+        "filename": "plan.pdf",
+        "file_data": format!("data:application/pdf;base64,{b64}"),
+    } })],
+);
+```
+
+The message is stored in full on the conversation, attachments included. A model
+that cannot take a part refuses the request, and the run fails with the
+provider's error (`provider returned 400 …`).
+
+#### Request options and schema order
+
+- `Agent::extra_body` adds top-level fields to each of the agent's model
+  requests: `{"temperature": 0}`, or provider options such as OpenRouter's
+  `"plugins": [{"id": "file-parser", "pdf": {"engine": "native"}}]`. Fields the
+  runtime sets (`model`, `messages`, `tools`, `response_format`, streaming) are
+  not overridden.
+- Models tend to write an answer's fields in the order the schema lists them,
+  and a `serde_json::Value` sorts its keys. When the order matters, override
+  `Agent::response_schema_text` with the schema as JSON text; it is sent as
+  written.
+
+#### Testing a job offline
+
+Under `agui.provider.kind: stub`, put a `StubReplies` in the context's shared
+store and runs of the named agents answer with the canned text, so the code that
+parses a job's result can be tested without a model:
+
+```rust
+ctx.shared_store.insert(
+    loco_rs::agui::StubReplies::new().reply("room_reader", r#"{"rooms": ["Kitchen"]}"#),
+);
+```
+
 ## Delegation: subagents are runs
 
 An agent names the other registered agents it may hand work to:
@@ -708,14 +769,15 @@ needs:
 - **Deterministic workflows.** `SequentialAgent` / `ParallelAgent` / `LoopAgent`
   orchestrate child agents (pipe / fan-out / iterate) without an LLM in the loop.
 - **Structured output.** `Agent::response_schema` constrains the answer to a JSON
-  schema — reliable reports.
+  schema — reliable reports (`response_schema_text` to send it as written).
 - **Planning & thinking.** `Agent::planner` (see `react_planner()`) adds a
   plan-then-act directive; the model's reasoning streams as `THINKING_CONTENT`.
 - **Human-in-the-loop.** `ask_user` pauses for a clarifying answer;
   `suggest_followups` streams next-step prompts; long tools report progress via
   `ctx.progress()`.
-- **Vision.** `multimodal_content(text, image_urls)` stores a user turn as
-  image+text content for vision models.
+- **Vision and files.** `multimodal_content(text, image_urls)` stores a user turn
+  as image+text content for vision models; `content_parts(text, parts)` takes any
+  content parts (a PDF `file` part, for example).
 - **Eval.** `EvalCase` + `run_suite` assert on the trajectory (tools called +
   output) for regression tests.
 

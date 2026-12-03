@@ -257,6 +257,28 @@ pub trait Provider: Send + Sync {
     /// counterpart to [`RigProvider::with_response_format`], usable through a
     /// `Box<dyn Provider>`.
     fn set_response_format(&mut self, _schema: Value) {}
+
+    /// [`set_response_format`](Provider::set_response_format) with the schema as
+    /// JSON text, sent as written so its properties keep their order (a
+    /// [`Value`] sorts its keys; models tend to write fields in the order the
+    /// schema lists them). The default parses the text and calls
+    /// `set_response_format`; text that is not JSON is ignored.
+    fn set_response_format_text(&mut self, schema: &str) {
+        match serde_json::from_str(schema) {
+            Ok(value) => self.set_response_format(value),
+            Err(e) => {
+                warn!(target: "loco_rs::agui", error = %e, "response schema is not JSON; ignored")
+            }
+        }
+    }
+
+    /// Extra top-level fields to send with every request — sampling
+    /// (`temperature`) or provider options (OpenRouter `plugins`). `extra` is a
+    /// JSON object; fields the provider sets itself (`model`, `messages`,
+    /// `tools`, `stream`, `stream_options`, `response_format`) are not
+    /// overridden. A no-op on providers that do not send JSON requests (the
+    /// [`StubProvider`]).
+    fn set_extra_body(&mut self, _extra: Value) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -359,11 +381,25 @@ fn content_value(content: &str) -> Value {
 /// ```
 #[must_use]
 pub fn multimodal_content(text: &str, image_urls: &[String]) -> String {
-    let mut parts = vec![json!({ "type": "text", "text": text })];
-    for url in image_urls {
-        parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
-    }
-    Value::Array(parts).to_string()
+    content_parts(
+        text,
+        image_urls
+            .iter()
+            .map(|url| json!({ "type": "image_url", "image_url": { "url": url } })),
+    )
+}
+
+/// Like [`multimodal_content`], with any OpenAI-compatible content parts after
+/// the text: `image_url` parts, or a `file` part for providers that read files
+/// (OpenRouter takes a PDF as
+/// `{"type": "file", "file": {"filename": "plan.pdf", "file_data": "data:application/pdf;base64,…"}}`).
+/// The parts are forwarded to the provider as written; a model that cannot take
+/// a part refuses the request.
+#[must_use]
+pub fn content_parts(text: &str, parts: impl IntoIterator<Item = Value>) -> String {
+    let mut all = vec![json!({ "type": "text", "text": text })];
+    all.extend(parts);
+    Value::Array(all).to_string()
 }
 
 /// Incrementally assembles OpenAI-style streaming chunks into deltas + a final
@@ -591,6 +627,12 @@ impl<T: ?Sized + Provider> Provider for Box<T> {
     fn set_response_format(&mut self, schema: Value) {
         (**self).set_response_format(schema);
     }
+    fn set_response_format_text(&mut self, schema: &str) {
+        (**self).set_response_format_text(schema);
+    }
+    fn set_extra_body(&mut self, extra: Value) {
+        (**self).set_extra_body(extra);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -614,7 +656,24 @@ pub struct RigProvider {
     client: reqwest::Client,
     /// Tunables (headers, sampling params, caching, resiliency).
     config: RigConfig,
+    /// The `response_format` as JSON text, sent as written (see
+    /// [`Provider::set_response_format_text`]). Takes precedence over
+    /// `config.response_format`.
+    response_format_text: Option<String>,
+    /// Extra top-level request fields (see [`Provider::set_extra_body`]).
+    extra_body: serde_json::Map<String, Value>,
 }
+
+/// Request fields [`RigProvider`] sets itself, which an extra body may not
+/// override.
+const RESERVED_BODY_FIELDS: [&str; 6] = [
+    "model",
+    "messages",
+    "tools",
+    "stream",
+    "stream_options",
+    "response_format",
+];
 
 /// Optional tunables for [`RigProvider`]. Defaults leave the request body and
 /// headers exactly as before this struct existed.
@@ -720,6 +779,8 @@ impl RigProvider {
             model: model.into(),
             client,
             config,
+            response_format_text: None,
+            extra_body: serde_json::Map::new(),
         }
     }
 
@@ -783,10 +844,27 @@ impl RigProvider {
         if let Some(p) = self.config.top_p {
             body["top_p"] = json!(p);
         }
-        if let Some(rf) = &self.config.response_format {
-            body["response_format"] = rf.clone();
+        for (key, value) in &self.extra_body {
+            if !RESERVED_BODY_FIELDS.contains(&key.as_str()) {
+                body[key.as_str()] = value.clone();
+            }
+        }
+        if self.response_format_text.is_none() {
+            if let Some(rf) = &self.config.response_format {
+                body["response_format"] = rf.clone();
+            }
         }
         body
+    }
+
+    /// The request body as sent: `body` serialized, with a `response_format`
+    /// given as text spliced in as written.
+    fn encode(&self, body: &Value) -> String {
+        let text = body.to_string();
+        match (&self.response_format_text, text.strip_suffix('}')) {
+            (Some(rf), Some(head)) => format!("{head},\"response_format\":{rf}}}"),
+            _ => text,
+        }
     }
 
     /// Attach auth + optional OpenRouter attribution headers.
@@ -795,7 +873,8 @@ impl RigProvider {
             .client
             .post(self.endpoint())
             .bearer_auth(&self.api_key)
-            .json(body);
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(self.encode(body));
         if let Some(referer) = &self.config.referer {
             req = req.header("HTTP-Referer", referer);
         }
@@ -870,10 +949,32 @@ impl Provider for RigProvider {
     }
 
     fn set_response_format(&mut self, schema: Value) {
+        self.response_format_text = None;
         self.config.response_format = Some(json!({
             "type": "json_schema",
             "json_schema": { "name": "response", "schema": schema, "strict": true }
         }));
+    }
+
+    fn set_response_format_text(&mut self, schema: &str) {
+        if let Err(e) = serde_json::from_str::<serde::de::IgnoredAny>(schema) {
+            warn!(target: "loco_rs::agui", error = %e, "response schema is not JSON; ignored");
+            return;
+        }
+        self.config.response_format = None;
+        self.response_format_text = Some(format!(
+            "{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"response\",\"strict\":true,\"schema\":{}}}}}",
+            schema.trim()
+        ));
+    }
+
+    fn set_extra_body(&mut self, extra: Value) {
+        match extra {
+            Value::Object(map) => self.extra_body = map,
+            other => {
+                warn!(target: "loco_rs::agui", body = %other, "extra request body is not an object; ignored")
+            }
+        }
     }
 
     fn provider_name(&self) -> String {
@@ -1272,12 +1373,45 @@ impl Provider for StubProvider {
 /// Split `text` into chunks of at most `n` whitespace-separated words,
 /// preserving a trailing space between chunks so re-concatenation is lossless
 /// up to internal whitespace normalization.
+/// `text` in chunks of `n` words that concatenate back to exactly `text`, so a
+/// streamed reply (JSON included) arrives as written.
 fn chunk_words(text: &str, n: usize) -> Vec<String> {
-    let words: Vec<&str> = text.split_whitespace().collect();
+    let words: Vec<&str> = text.split_inclusive(char::is_whitespace).collect();
     if words.is_empty() {
         return vec![text.to_string()];
     }
-    words.chunks(n.max(1)).map(|c| c.join(" ")).collect()
+    words.chunks(n.max(1)).map(|c| c.concat()).collect()
+}
+
+/// Canned [`StubProvider`] replies per agent. Put one in `ctx.shared_store`
+/// and, under `agui.provider.kind: stub`, runs of the named agents answer with
+/// their reply instead of the stub's generic sentence — a way to test code that
+/// parses an agent's answer (a job's typed result) offline:
+///
+/// ```rust,ignore
+/// ctx.shared_store.insert(StubReplies::new().reply("room_reader", r#"{"rooms": []}"#));
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct StubReplies(std::collections::HashMap<String, String>);
+
+impl StubReplies {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Answer runs of `agent` with `reply`.
+    #[must_use]
+    pub fn reply(mut self, agent: impl Into<String>, reply: impl Into<String>) -> Self {
+        self.0.insert(agent.into(), reply.into());
+        self
+    }
+
+    /// The reply for `agent`, if one was set.
+    #[must_use]
+    pub fn get(&self, agent: &str) -> Option<&str> {
+        self.0.get(agent).map(String::as_str)
+    }
 }
 
 #[cfg(all(test, feature = "agui"))]
@@ -1715,6 +1849,68 @@ mod tests {
         Provider::set_response_format(&mut boxed, schema.clone());
         let body = boxed.build_body("s", &[], &[]);
         assert_eq!(body["response_format"]["json_schema"]["schema"], schema);
+    }
+
+    #[test]
+    fn response_format_text_is_sent_as_written() {
+        let schema = r#"{"type": "object", "properties": {"summary": {"type": "string"}, "phases": {"type": "array"}, "items": {"type": "array"}}}"#;
+        let mut boxed: Box<dyn Provider> = Box::new(RigProvider::new("k", None, "m"));
+        boxed.set_response_format_text(schema);
+        let mut p = RigProvider::new("k", None, "m");
+        Provider::set_response_format_text(&mut p, schema);
+        let body = p.build_body("s", &[], &[]);
+        let sent = p.encode(&body);
+        let parsed: Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(parsed["response_format"]["type"], "json_schema");
+        assert_eq!(parsed["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(parsed["model"], "m");
+        // The properties keep their written order (a `Value` would sort them).
+        let at = |k: &str| sent.find(&format!("\"{k}\": {{")).unwrap();
+        assert!(at("summary") < at("phases"));
+        assert!(at("phases") < at("items"));
+
+        // Text that is not JSON is ignored, not sent.
+        let mut bad = RigProvider::new("k", None, "m");
+        Provider::set_response_format_text(&mut bad, "{ nope");
+        let sent = bad.encode(&bad.build_body("s", &[], &[]));
+        assert!(serde_json::from_str::<Value>(&sent).unwrap()["response_format"].is_null());
+    }
+
+    #[test]
+    fn extra_body_adds_fields_but_not_over_the_request() {
+        let mut p = RigProvider::new("k", None, "m");
+        let mut boxed: Box<dyn Provider> = Box::new(RigProvider::new("k", None, "m"));
+        let extra = json!({
+            "temperature": 0,
+            "plugins": [{ "id": "file-parser", "pdf": { "engine": "native" } }],
+            "model": "other",
+            "stream": false,
+        });
+        boxed.set_extra_body(extra.clone());
+        Provider::set_extra_body(&mut p, extra);
+        let body = p.build_body("s", &[ChatMessage::text("user", "hi")], &[]);
+        assert_eq!(body["temperature"], json!(0));
+        assert_eq!(body["plugins"][0]["pdf"]["engine"], "native");
+        assert_eq!(body["model"], "m");
+        assert!(body.get("stream").is_none());
+    }
+
+    #[test]
+    fn content_parts_forward_file_parts() {
+        let file = json!({ "type": "file", "file": {
+            "filename": "plan.pdf", "file_data": "data:application/pdf;base64,JVBE" } });
+        let content = content_parts("read this", [file.clone()]);
+        let msgs = messages_to_json("", &[ChatMessage::text("user", &content)], false);
+        assert_eq!(msgs[0]["content"][0]["text"], "read this");
+        assert_eq!(msgs[0]["content"][1], file);
+    }
+
+    #[test]
+    fn stub_chunks_rejoin_to_the_reply() {
+        let reply = "{\"rooms\": [\n  {\"name\": \"BATH  2\"},\n  {\"name\": \"KITCHEN\"}]}";
+        assert_eq!(chunk_words(reply, 3).concat(), reply);
+        assert_eq!(chunk_words("", 3).concat(), "");
+        assert!(chunk_words("one two three four five", 3).len() > 1);
     }
 
     #[test]

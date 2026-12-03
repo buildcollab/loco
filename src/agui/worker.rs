@@ -313,11 +313,14 @@ async fn drive(
     let guardrail = agent.guardrail(&actx);
     let budget = agent.budget(&actx);
     let hooks = agent.hooks();
-    let mut provider = service::provider(ctx, &agent.model());
+    let mut provider = service::provider_for_agent(ctx, agent.name(), &agent.model());
     // Structured output: constrain the answer to the agent's response schema.
     // A no-op on providers without structured output (e.g. the stub).
-    if let Some(schema) = agent.response_schema(&actx) {
-        provider.set_response_format(schema);
+    if let Some(schema) = agent.response_schema_text(&actx) {
+        provider.set_response_format_text(&schema);
+    }
+    if let Some(extra) = agent.extra_body(&actx) {
+        provider.set_extra_body(extra);
     }
 
     // The run's tool context: app deps, principal, scope, token resolver, the
@@ -489,6 +492,29 @@ pub async fn dispatch_run(
     conversation_id: i32,
     args: RunArgs,
 ) -> Result<()> {
+    dispatch(ctx, registry, conversation_id, args, Executor::Configured)
+        .await
+        .map(|_| ())
+}
+
+/// Who drives a dispatched run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Executor {
+    /// The executor `agui.execution` names: an in-process task, or the queue.
+    Configured,
+    /// The caller, on its own task ([`execute_job`]).
+    Caller,
+}
+
+/// [`dispatch_run`], handing the run to `executor`. With [`Executor::Caller`]
+/// it returns the run's cancellation token for the caller to [`execute`] with.
+async fn dispatch(
+    ctx: &AppContext,
+    registry: &Arc<AgentRegistry>,
+    conversation_id: i32,
+    args: RunArgs,
+    executor: Executor,
+) -> Result<Option<CancellationToken>> {
     let conversation = conversations::Entity::find_by_id(conversation_id)
         .one(&ctx.db)
         .await?
@@ -583,7 +609,7 @@ pub async fn dispatch_run(
         .await?;
         return Err(run_in_progress());
     }
-    let started = start_claimed(ctx, registry, &args).await;
+    let started = start_claimed(ctx, registry, &args, executor).await;
     if let Err(err) = &started {
         // Nothing will execute this run: fail it and free the conversation.
         let _ = task::reject(&ctx.db, &args.run_id, &err.to_string()).await;
@@ -602,16 +628,21 @@ fn run_in_progress() -> Error {
     )
 }
 
-/// Register the run in the hub and hand it to the configured executor. The
+/// Register the run in the hub and hand it to `executor`; for
+/// [`Executor::Caller`], return the run's cancellation token instead. The
 /// caller holds the conversation's active-run slot.
 async fn start_claimed(
     ctx: &AppContext,
     registry: &Arc<AgentRegistry>,
     args: &RunArgs,
-) -> Result<()> {
+    executor: Executor,
+) -> Result<Option<CancellationToken>> {
     let args = args.clone();
     let hub = run_hub(ctx);
     let handle = hub.start(&args.run_id).await?;
+    if executor == Executor::Caller {
+        return Ok(Some(handle.cancel));
+    }
 
     let execution = ctx
         .config
@@ -638,7 +669,7 @@ async fn start_claimed(
             spawn_inline(ctx.clone(), registry.clone(), args, handle.cancel);
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// A headless run that was started: the new conversation's public id and the run
@@ -694,6 +725,20 @@ pub async fn start_run(
     principal: Principal,
     scope: Option<serde_json::Value>,
 ) -> Result<StartedRun> {
+    let (run, args) = open_run(ctx, registry, agent_id, message.into(), principal, scope).await?;
+    dispatch_run(ctx, registry, run.conversation_id, args).await?;
+    Ok(run)
+}
+
+/// Open a fresh conversation for `agent_id` and the arguments of its first run.
+async fn open_run(
+    ctx: &AppContext,
+    registry: &Arc<AgentRegistry>,
+    agent_id: &str,
+    message: String,
+    principal: Principal,
+    scope: Option<serde_json::Value>,
+) -> Result<(StartedRun, RunArgs)> {
     if registry.get(agent_id).is_none() {
         return Err(Error::NotFound);
     }
@@ -714,18 +759,18 @@ pub async fn start_run(
         run_id: run_id.clone(),
         input: RunAgentInput {
             run_id: None,
-            message: Some(message.into()),
+            message: Some(message),
             resume: Vec::new(),
         },
         principal,
         ..Default::default()
     };
-    dispatch_run(ctx, registry, conversation.id, args).await?;
-    Ok(StartedRun {
+    let run = StartedRun {
         conversation_pid: pid.to_string(),
         run_id,
         conversation_id: conversation.id,
-    })
+    };
+    Ok((run, args))
 }
 
 /// Run an agent as a **job**: one input in, one typed result out, no client
@@ -760,6 +805,11 @@ pub async fn run_job<T: serde::de::DeserializeOwned>(
 ) -> Result<T> {
     let run = start_run(ctx, registry, agent_id, input, principal, scope).await?;
     let done = task::wait(&ctx.db, &run.run_id, timeout).await?;
+    job_output(agent_id, done)
+}
+
+/// A settled job's result as `T`, or its failure as an error.
+fn job_output<T: serde::de::DeserializeOwned>(agent_id: &str, done: task::AgentTask) -> Result<T> {
     match done.state {
         task::TaskState::Completed => done.output(),
         state => Err(Error::Message(format!(
@@ -767,6 +817,68 @@ pub async fn run_job<T: serde::de::DeserializeOwned>(
             done.error.unwrap_or_default()
         ))),
     }
+}
+
+/// [`run_job`], with the run driven **on the calling task** whatever
+/// `agui.execution` says. It opens the conversation and task like any run (so
+/// the run is recorded, tenanted by `scope` and cancellable through the hub),
+/// then [`execute`]s it here and reads the result.
+///
+/// Use it from code that is itself running in a background worker: with
+/// `agui.execution=worker`, [`run_job`] would enqueue the run and block this
+/// worker until another one picks it up — with every worker busy that way, or
+/// a single worker, nothing ever would. It also runs the job on exactly the
+/// `ctx` given, so a caller can hand it a context with its own provider
+/// settings (a tenant's API key, a model).
+///
+/// A run still going after `timeout` is cancelled (mid-stream included) and
+/// is an `Err`.
+///
+/// # Errors
+/// As [`run_job`].
+pub async fn execute_job<T: serde::de::DeserializeOwned>(
+    ctx: &AppContext,
+    registry: &Arc<AgentRegistry>,
+    agent_id: &str,
+    input: impl Into<String>,
+    principal: Principal,
+    scope: Option<serde_json::Value>,
+    timeout: std::time::Duration,
+) -> Result<T> {
+    let (run, args) = open_run(ctx, registry, agent_id, input.into(), principal, scope).await?;
+    let cancel = dispatch(
+        ctx,
+        registry,
+        run.conversation_id,
+        args.clone(),
+        Executor::Caller,
+    )
+    .await?
+    .ok_or_else(|| Error::string("the run was not handed to the caller"))?;
+    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timer = AbortOnDrop(tokio::spawn({
+        let (cancel, timed_out) = (cancel.clone(), timed_out.clone());
+        async move {
+            tokio::time::sleep(timeout).await;
+            timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+            cancel.cancel();
+        }
+    }));
+    // A failure is recorded on the run's task, which is read below.
+    let _ = execute(ctx, registry, &args, cancel).await;
+    drop(timer);
+    let done = task::get(&ctx.db, &run.run_id)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if timed_out.load(std::sync::atomic::Ordering::SeqCst)
+        && done.state != task::TaskState::Completed
+    {
+        return Err(Error::Message(format!(
+            "run {} did not settle within {timeout:?}",
+            run.run_id
+        )));
+    }
+    job_output(agent_id, done)
 }
 
 /// The durable run job. Register one instance per process via
@@ -816,7 +928,7 @@ impl BackgroundWorker<RunArgs> for RunAgentJob {
 
 #[cfg(all(test, feature = "agui", feature = "with-db"))]
 pub(crate) mod tests {
-    use sea_orm::{EntityTrait, PaginatorTrait};
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
     use sea_orm_migration::SchemaManager;
 
     use super::{seed_turn, DbStore, RunAgentInput};
@@ -1423,6 +1535,113 @@ pub(crate) mod tests {
         let rows = messages::Entity::find().all(&ctx.db).await.unwrap();
         let roles: Vec<&str> = rows.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user", "assistant"]);
+    }
+
+    /// A job agent: a response schema, no tools.
+    struct Rooms;
+
+    #[async_trait::async_trait]
+    impl Agent for Rooms {
+        fn name(&self) -> &str {
+            "rooms"
+        }
+        fn model(&self) -> String {
+            "stub-model".to_string()
+        }
+        async fn system_prompt(&self, _ctx: &AgentCtx<'_>) -> crate::Result<String> {
+            Ok("You list rooms.".to_string())
+        }
+        fn tools(&self) -> Tools {
+            Tools::new()
+        }
+        fn response_schema(&self, _ctx: &AgentCtx<'_>) -> Option<serde_json::Value> {
+            Some(serde_json::json!({ "type": "object" }))
+        }
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct RoomList {
+        rooms: Vec<String>,
+    }
+
+    #[tokio::test]
+    async fn execute_job_runs_on_the_caller_and_returns_the_typed_result() {
+        let (mut ctx, _) = agent_app().await;
+        // Worker execution with no queue behind it: a run handed to the queue
+        // would never execute, so this only passes if the caller drives it.
+        if let Some(agui) = ctx.config.agui.as_mut() {
+            agui.execution = crate::config::ExecutionConfig::Worker;
+        }
+        ctx.config.workers.mode = crate::config::WorkerMode::BackgroundQueue;
+        ctx.shared_store
+            .insert(crate::agui::provider::StubReplies::new().reply(
+                "rooms",
+                "Here they are:\n```json\n{\"rooms\": [\"Bed 2\",  \"Kitchen\"]}\n```",
+            ));
+        let mut registry = AgentRegistry::new();
+        registry.register(Echo);
+        registry.register(Rooms);
+        let registry = Arc::new(registry);
+        let scope = serde_json::json!({ "organization_id": 7 });
+
+        let found: RoomList = super::execute_job(
+            &ctx,
+            &registry,
+            "rooms",
+            crate::agui::provider::multimodal_content(
+                "List the rooms.",
+                &["data:image/png;base64,AAAA".to_string()],
+            ),
+            Principal::default(),
+            Some(scope.clone()),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        // The canned reply arrives as written (whitespace inside strings kept).
+        assert_eq!(found.rooms, ["Bed 2", "Kitchen"]);
+
+        // The run is recorded like any other, in the given scope.
+        let conv = conversations::Entity::find()
+            .filter(conversations::Column::AgentId.eq("rooms"))
+            .one(&ctx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.scope, Some(scope));
+        let rows = messages::Entity::find()
+            .filter(messages::Column::ConversationId.eq(conv.id))
+            .all(&ctx.db)
+            .await
+            .unwrap();
+        assert!(rows[0].content.as_deref().unwrap().contains("image_url"));
+
+        // Another agent still gets the stub's own reply.
+        let err = super::execute_job::<RoomList>(
+            &ctx,
+            &registry,
+            "echo",
+            "hello",
+            Principal::default(),
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no JSON"), "{err}");
+        // An unknown agent opens nothing.
+        let err = super::execute_job::<RoomList>(
+            &ctx,
+            &registry,
+            "ghost",
+            "hello",
+            Principal::default(),
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::Error::NotFound), "{err:?}");
     }
 
     #[tokio::test]

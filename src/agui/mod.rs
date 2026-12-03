@@ -154,7 +154,7 @@ pub use scope::{NoScope, ScopeResolver};
 #[cfg(feature = "with-db")]
 pub use service::{
     assemble_system, clear_active_run, create_conversation, find_conversation,
-    provider as config_provider, set_active_run,
+    provider as config_provider, provider_for_agent, set_active_run,
 };
 #[cfg(feature = "with-db")]
 pub use state_tool::builtin_state_tools;
@@ -164,7 +164,8 @@ pub use store::{DbArtifactStore, DbMemoryStore, DbStore};
 pub use task::{AgentTask, NewTask, TaskFilter, TaskSink, TaskState};
 #[cfg(feature = "with-db")]
 pub use worker::{
-    dispatch_run, execute, run_job, spawn_inline, start_run, RunAgentJob, RunArgs, StartedRun,
+    dispatch_run, execute, execute_job, run_job, spawn_inline, start_run, RunAgentJob, RunArgs,
+    StartedRun,
 };
 // Re-exported so generated app code can build cancellation tokens / run hubs
 // without adding `tokio-util` as a direct dependency.
@@ -173,9 +174,9 @@ pub use protocol::{
     AguiEvent, Interrupt, ResumeItem, ResumePayload, RunAgentInput, RunOutcome,
 };
 pub use provider::{
-    history_from_parts, multimodal_content, AgentDelta, ChatMessage, Provider, RigConfig,
-    RigProvider, StreamAssembler, StubProvider, ToolCallReq, ToolKind, ToolSpec, TurnOutcome,
-    Usage, OPENAI_BASE_URL, OPENROUTER_BASE_URL,
+    content_parts, history_from_parts, multimodal_content, AgentDelta, ChatMessage, Provider,
+    RigConfig, RigProvider, StreamAssembler, StubProvider, StubReplies, ToolCallReq, ToolKind,
+    ToolSpec, TurnOutcome, Usage, OPENAI_BASE_URL, OPENROUTER_BASE_URL,
 };
 pub use runtime::{
     resume, resume_with_subagents, run_turn, run_turn_with_subagents, AllowAll, ConversationStore,
