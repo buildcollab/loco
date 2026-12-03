@@ -95,6 +95,25 @@ where
     })
 }
 
+/// Builds the queue depth sample from a `GROUP BY status` result and the
+/// `run_at` of the oldest due, still queued job. Shared by the Postgres and
+/// `SQLite` providers.
+// buildcollab: queue metrics
+pub fn queue_stats(
+    by_status: Vec<(String, i64)>,
+    oldest_due: Option<DateTime<Utc>>,
+) -> crate::metrics::queue::QueueStats {
+    crate::metrics::queue::QueueStats {
+        by_status: by_status
+            .into_iter()
+            .map(|(status, n)| (status, u64::try_from(n).unwrap_or(0)))
+            .collect(),
+        #[allow(clippy::cast_precision_loss)]
+        oldest_queued_age_secs: oldest_due
+            .map(|at| (Utc::now() - at).num_milliseconds().max(0) as f64 / 1000.0),
+    }
+}
+
 #[derive(Debug)]
 pub struct RunOpts {
     pub num_workers: u32,
@@ -325,6 +344,11 @@ impl JobRegistry {
 
                     if let Some(job) = job_opt {
                         debug!(job_id = %job.id, job_name = %job.name, "Processing job");
+                        // buildcollab: queue metrics
+                        crate::metrics::queue::record_wait(
+                            &job.name,
+                            (Utc::now() - job.run_at).to_std().unwrap_or_default(),
+                        );
                         if let Some(handler) = handlers.get(&job.name) {
                             let run = handler(job.id.clone(), job.data.clone());
                             let result = match heartbeat {

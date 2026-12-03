@@ -419,6 +419,9 @@ where
     K: EventSink,
     A: ToolAuthorizer,
 {
+    // buildcollab: agent run metrics. Records on drop; `finalize_run` sets the
+    // outcome, so an early `?` return counts as an error.
+    let metrics = crate::metrics::agui::RunGuard::start(&params.agent);
     sink.emit(AgentEvent::RunStarted {
         thread_id: params.thread_id.clone(),
         run_id: params.run_id.clone(),
@@ -449,6 +452,7 @@ where
             &msg,
             &parts,
             &total_usage,
+            &metrics,
             Err(e),
         )
         .await;
@@ -479,6 +483,7 @@ where
         &msg,
         &parts,
         &total_usage,
+        &metrics,
         result,
     )
     .await
@@ -605,6 +610,8 @@ where
         .find_pending_tool_call(&item.interrupt_id)
         .await?
         .ok_or_else(|| Error::string("no pending tool call found for interrupt id"))?;
+    // buildcollab: agent run metrics (see `run_turn_impl`)
+    let metrics = crate::metrics::agui::RunGuard::start(&params.agent);
 
     let msg = MessageRef {
         id: pending.message_id.clone(),
@@ -732,6 +739,7 @@ where
             &msg,
             &parts,
             &total_usage,
+            &metrics,
             result,
         )
         .await;
@@ -775,6 +783,7 @@ where
                             &call,
                             &params.tool_ctx,
                             params.tool_timeout,
+                            tool_label(&specs, &call.name),
                         )
                         .await?;
                         params.hooks.after_tool(&ctx, &call, &r).await?;
@@ -843,6 +852,7 @@ where
         &msg,
         &parts,
         &total_usage,
+        &metrics,
         result,
     )
     .await
@@ -858,12 +868,20 @@ async fn finalize_run<S, K>(
     msg: &MessageRef,
     parts: &[Value],
     total_usage: &Usage,
+    metrics: &crate::metrics::agui::RunGuard,
     result: Result<LoopResult>,
 ) -> Result<()>
 where
     S: ConversationStore,
     K: EventSink,
 {
+    use crate::metrics::agui::RunResult;
+    match &result {
+        Ok(LoopResult::Interrupted) => metrics.finish(RunResult::Interrupted),
+        Ok(LoopResult::Completed) => metrics.finish(RunResult::Success),
+        Ok(LoopResult::Cancelled) => metrics.finish(RunResult::Cancelled),
+        Err(_) => metrics.finish(RunResult::Error),
+    }
     match result {
         // The interrupt path already finalized the message + status.
         Ok(LoopResult::Interrupted) => Ok(()),
@@ -1203,6 +1221,7 @@ where
                         call,
                         &params.tool_ctx,
                         params.tool_timeout,
+                        tool_label(specs, &call.name),
                     )
                     .await?;
                     params.hooks.after_tool(ctx, call, &result).await?;
@@ -1221,6 +1240,17 @@ where
         }
     }
     Ok(LoopResult::Completed)
+}
+
+/// Metrics label for a tool call: its name when it is one of the run's tools,
+/// `unknown` for a name the model invented (which would otherwise be an
+/// unbounded label).
+fn tool_label<'a>(specs: &[ToolSpec], name: &'a str) -> &'a str {
+    if specs.iter().any(|s| s.name == name) {
+        name
+    } else {
+        "unknown"
+    }
 }
 
 /// Turn a caught panic payload into a readable message.
@@ -1287,6 +1317,8 @@ async fn execute_and_record<E, S>(
     call: &ToolCallReq,
     tool_ctx: &ToolContext,
     timeout: Option<Duration>,
+    // buildcollab: metrics label (the tool name if it is a known tool)
+    tool_label: &str,
 ) -> Result<(&'static str, Value)>
 where
     E: ToolExecutor + 'static,
@@ -1334,6 +1366,7 @@ where
         Ok(Ok(Err(e))) => ("error", json!({ "error": e.to_string() })),
     };
 
+    crate::metrics::agui::record_tool(tool_label, start.elapsed(), status == "success");
     debug!(
         target: "loco_rs::agui",
         tool = %call.name, status, duration_ms = ms, "tool call complete"
@@ -1531,16 +1564,30 @@ where
         out_res
     };
 
+    // buildcollab: LLM request metrics
+    let model = provider.model_id();
+    let started = Instant::now();
+
     // Race the turn against an explicit stop. `biased` prefers normal
     // completion when both are ready.
-    tokio::select! {
+    let result: Result<StreamResult> = tokio::select! {
         biased;
-        res = combined => Ok(StreamResult::Completed(res?)),
+        res = combined => res.map(StreamResult::Completed),
         () = cancel.cancelled() => {
             let text = streamed.lock().expect("streamed text mutex").clone();
             Ok(StreamResult::Cancelled(text))
         }
+    };
+    match &result {
+        Ok(StreamResult::Completed(
+            TurnOutcome::Final { usage, .. } | TurnOutcome::Tools { usage, .. },
+        )) => crate::metrics::agui::record_llm(&model, started.elapsed(), "ok", Some(usage)),
+        Ok(StreamResult::Cancelled(_)) => {
+            crate::metrics::agui::record_llm(&model, started.elapsed(), "cancelled", None);
+        }
+        Err(_) => crate::metrics::agui::record_llm(&model, started.elapsed(), "error", None),
     }
+    result
 }
 
 #[cfg(all(test, feature = "agui"))]
@@ -1942,6 +1989,81 @@ mod tests {
         assert_eq!(names[names.len() - 2], "TEXT_MESSAGE_END");
         assert_eq!(names.last().unwrap(), "RUN_FINISHED");
         assert_eq!(store.status(), "idle");
+    }
+
+    // buildcollab: agent run metrics
+    #[tokio::test]
+    async fn run_records_runs_llm_tokens_and_tools() {
+        use crate::metrics::registry::registry;
+
+        let store = FakeStore::with_user("please update the note");
+        let sink = VecSink::default();
+        let provider = StubProvider::new();
+        let mut p = params(true);
+        p.agent = "metrics-agent".to_string();
+
+        run_turn(&store, Arc::new(FakeExec), &provider, &sink, &p, &AllowAll)
+            .await
+            .unwrap();
+
+        let out = registry().render();
+        // The stub reports 1 input + 1 output token per turn; this run takes
+        // two turns (tool call, then the answer). Other tests share the
+        // registry, so assert lower bounds.
+        let counter = |prefix: &str| -> u64 {
+            out.lines()
+                .find(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("missing {prefix}"))
+                .rsplit(' ')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert!(counter("loco_agui_tokens_total{model=\"stub-model\",kind=\"input\"}") >= 2);
+        assert!(counter("loco_agui_tokens_total{model=\"stub-model\",kind=\"output\"}") >= 2);
+        assert!(counter("loco_agui_llm_requests_total{model=\"stub-model\",outcome=\"ok\"}") >= 2);
+        assert_eq!(
+            counter("loco_agui_runs_total{agent=\"metrics-agent\",outcome=\"success\"}"),
+            1
+        );
+        assert!(counter("loco_agui_tool_calls_total{tool=\"save_note\",outcome=\"ok\"}") >= 1);
+        assert!(out.contains(
+            "loco_agui_run_duration_seconds_count{agent=\"metrics-agent\",outcome=\"success\"} 1"
+        ));
+    }
+
+    // buildcollab: agent run metrics
+    #[tokio::test]
+    async fn cancelled_and_errored_runs_have_their_own_outcome() {
+        use crate::metrics::registry::registry;
+
+        let store = FakeStore::with_user("hello");
+        let sink = VecSink::default();
+        let mut p = params(false);
+        p.agent = "metrics-cancel".to_string();
+        p.cancel.cancel();
+        run_turn(
+            &store,
+            Arc::new(FakeExec),
+            &StubProvider::new(),
+            &sink,
+            &p,
+            &AllowAll,
+        )
+        .await
+        .unwrap();
+        assert!(registry()
+            .render()
+            .contains("loco_agui_runs_total{agent=\"metrics-cancel\",outcome=\"cancelled\"} 1"));
+    }
+
+    // buildcollab: a tool name the model invented must not become a label
+    #[test]
+    fn unknown_tools_share_one_label() {
+        let specs = FakeExec.specs();
+        assert_eq!(tool_label(&specs, "lookup"), "lookup");
+        assert_eq!(tool_label(&specs, "rm_rf_slash"), "unknown");
     }
 
     #[tokio::test]

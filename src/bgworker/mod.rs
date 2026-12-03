@@ -140,34 +140,60 @@ where
     W: BackgroundWorker<Args> + 'static,
 {
     let worker = Arc::new(worker);
-    Box::new(move |_job_id: JobId, job_data: JobData| {
+    // buildcollab: queue metrics (one place for every backend)
+    let class = W::class_name();
+    Box::new(move |job_id: JobId, job_data: JobData| {
+        use tracing::Instrument as _;
         let w = worker.clone();
-        Box::pin(async move {
-            let args = serde_json::from_value::<Args>(job_data);
-            match args {
-                Ok(args) => {
-                    // Wrap the perform call in catch_unwind to handle panics
-                    match std::panic::AssertUnwindSafe(w.perform(args))
-                        .catch_unwind()
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(panic) => {
-                            let panic_msg = panic
-                                .downcast_ref::<String>()
-                                .map(String::as_str)
-                                .or_else(|| panic.downcast_ref::<&str>().copied())
-                                .unwrap_or("Unknown panic occurred");
-                            tracing::error!(err = panic_msg, "worker panicked");
-                            Err(Error::string(panic_msg))
-                        }
-                    }
-                }
-                Err(err) => Err(err.into()),
+        let class = class.clone();
+        // One span per attempt, so a trace shows what a job did (database
+        // queries, outbound calls) under it.
+        let span = tracing::info_span!(
+            target: "loco_rs::bgworker",
+            "job.perform",
+            worker = %class,
+            job_id = %job_id,
+        );
+        Box::pin(
+            async move {
+                let started = std::time::Instant::now();
+                let result = erased_perform(&*w, job_data).await;
+                crate::metrics::queue::record_job(&class, started.elapsed(), result.is_ok());
+                result
             }
-        })
+            .instrument(span),
+        )
             as std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), crate::Error>> + Send>>
     })
+}
+
+/// Deserializes `job_data` and runs `w.perform`, turning a panic into an error.
+async fn erased_perform<Args, W>(w: &W, job_data: JobData) -> Result<(), crate::Error>
+where
+    Args: Send + Serialize + Sync + 'static + for<'de> Deserialize<'de>,
+    W: BackgroundWorker<Args> + 'static,
+{
+    match serde_json::from_value::<Args>(job_data) {
+        Ok(args) => {
+            // Wrap the perform call in catch_unwind to handle panics
+            match std::panic::AssertUnwindSafe(w.perform(args))
+                .catch_unwind()
+                .await
+            {
+                Ok(result) => result,
+                Err(panic) => {
+                    let panic_msg = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("Unknown panic occurred");
+                    tracing::error!(err = panic_msg, "worker panicked");
+                    Err(Error::string(panic_msg))
+                }
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Object-safe interface implemented by every queue backend (Postgres,
@@ -287,6 +313,29 @@ pub trait QueueProvider: Send + Sync {
     /// # Errors
     /// This function will return an error if it fails.
     async fn ping(&self) -> Result<()>;
+
+    /// Whether [`QueueProvider::stats`] returns data for this provider. Lets
+    /// the metrics sampler skip providers (Redis, the no-op queue) up front.
+    // buildcollab: queue metrics
+    fn supports_stats(&self) -> bool {
+        false
+    }
+
+    /// Job counts by status and the age of the oldest due job, for the queue
+    /// depth metrics. `None` when the provider cannot report them.
+    ///
+    /// # Errors
+    /// Returns the database error if the query fails.
+    // buildcollab: queue metrics
+    async fn stats(&self) -> Result<Option<crate::metrics::queue::QueueStats>> {
+        Ok(None)
+    }
+
+    /// Usage of the provider's own database connection pool, if it has one.
+    // buildcollab: queue metrics
+    fn pool_stats(&self) -> Option<crate::metrics::db::PoolStats> {
+        None
+    }
 
     /// Retrieves jobs from this provider, optionally filtered.
     ///
@@ -750,6 +799,29 @@ impl Queue {
     pub fn shutdown(&self) -> Result<()> {
         tracing::info!("Shutting down background job processing");
         self.0.shutdown()
+    }
+
+    /// Whether this queue can report depth statistics.
+    // buildcollab: queue metrics
+    #[must_use]
+    pub fn supports_stats(&self) -> bool {
+        self.0.supports_stats()
+    }
+
+    /// Job counts by status and the age of the oldest due job.
+    ///
+    /// # Errors
+    /// Returns the database error if the query fails.
+    // buildcollab: queue metrics
+    pub async fn stats(&self) -> Result<Option<crate::metrics::queue::QueueStats>> {
+        self.0.stats().await
+    }
+
+    /// Usage of the queue's own database connection pool, if it has one.
+    // buildcollab: queue metrics
+    #[must_use]
+    pub fn pool_stats(&self) -> Option<crate::metrics::db::PoolStats> {
+        self.0.pool_stats()
     }
 
     pub(crate) async fn get_jobs(

@@ -101,6 +101,9 @@ async fn run_ws<C: Channel>(
     for topic in &topics {
         subs.push(cable.subscribe(topic).await?);
     }
+    // buildcollab: cable metrics. Counts the connection until the socket ends.
+    let _connection =
+        crate::metrics::cable::ConnectionGuard::open(crate::metrics::cable::channel_name::<C>());
 
     let cancel = CancellationToken::new();
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -220,9 +223,14 @@ pub async fn sse_handler<C: Channel + Default>(
         });
     }
 
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|ev| (Ok(ev), rx))
-    });
+    // buildcollab: cable metrics. The guard lives in the stream's state, so the
+    // connection is counted until the client disconnects and the stream drops.
+    let connection =
+        crate::metrics::cable::ConnectionGuard::open(crate::metrics::cable::channel_name::<C>());
+    let stream =
+        futures_util::stream::unfold((rx, connection), |(mut rx, connection)| async move {
+            rx.recv().await.map(|ev| (Ok(ev), (rx, connection)))
+        });
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))

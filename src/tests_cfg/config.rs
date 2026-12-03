@@ -25,6 +25,8 @@ pub fn test_config() -> Config {
             host: "localhost".to_string(),
             ident: None,
             middlewares: middleware::Config::default(),
+            // buildcollab: monitoring endpoint security
+            monitoring: config::Monitoring::default(),
         },
         #[cfg(feature = "with-db")]
         database: get_database_config(),

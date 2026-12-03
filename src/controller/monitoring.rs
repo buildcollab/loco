@@ -8,7 +8,7 @@ use crate::config;
 use crate::{app::AppContext, server_info::ServerInfo, Result};
 use axum::{
     extract::State,
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -100,6 +100,59 @@ pub async fn readiness(State(ctx): State<AppContext>) -> (StatusCode, Response) 
     )
 }
 
+/// Constant-time equality of two byte strings.
+///
+/// Every byte of `expected` is always compared, and the result does not depend
+/// on where `provided` first differs, so response time does not leak how much
+/// of a guessed token was right. The length of `expected` is not secret here.
+// buildcollab: monitoring endpoint security
+fn constant_time_eq(expected: &[u8], provided: &[u8]) -> bool {
+    let mut diff = u8::from(expected.len() != provided.len());
+    for (i, e) in expected.iter().enumerate() {
+        let p = provided.get(i).copied().unwrap_or(0);
+        diff |= e ^ p;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Whether `headers` carry `Authorization: Bearer <token>` for `expected`.
+// buildcollab: monitoring endpoint security
+fn bearer_matches(expected: &str, headers: &HeaderMap) -> bool {
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let (scheme, rest) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(rest.trim())
+        })
+        .unwrap_or("");
+    // Compare even when nothing was provided, so a missing header costs the
+    // same as a wrong one.
+    constant_time_eq(expected.as_bytes(), provided.as_bytes()) && !provided.is_empty()
+}
+
+/// Access check shared by `/_server` and `/_metrics`. `None` lets the request
+/// through; otherwise the response to send: `404` when the endpoint is
+/// disabled, `401` when a token is configured and the request does not carry
+/// it.
+// buildcollab: monitoring endpoint security
+fn guard(enabled: bool, token: Option<&str>, headers: &HeaderMap) -> Option<Response> {
+    if !enabled {
+        return Some(StatusCode::NOT_FOUND.into_response());
+    }
+    let token = token?;
+    if bearer_matches(token, headers) {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response(),
+    )
+}
+
 /// Report information about the running server.
 ///
 /// Returns the [`ServerInfo`] manifest assembled during boot (application name
@@ -110,7 +163,12 @@ pub async fn readiness(State(ctx): State<AppContext>) -> (StatusCode, Response) 
 ///
 /// # Errors
 /// Returns an error only if the manifest fails to serialize to JSON.
-pub async fn server_info(State(ctx): State<AppContext>) -> Result<Response> {
+pub async fn server_info(State(ctx): State<AppContext>, headers: HeaderMap) -> Result<Response> {
+    // buildcollab: monitoring endpoint security
+    let monitoring = &ctx.config.server.monitoring;
+    if let Some(denied) = guard(monitoring.server_info.enable, monitoring.token(), &headers) {
+        return Ok(denied);
+    }
     let info = ctx
         .shared_store
         .get::<ServerInfo>()
@@ -126,7 +184,12 @@ pub async fn server_info(State(ctx): State<AppContext>) -> Result<Response> {
 ///
 /// # Errors
 /// This function always returns `Ok` with a `text/plain` response.
-pub async fn metrics(State(ctx): State<AppContext>) -> Result<Response> {
+pub async fn metrics(State(ctx): State<AppContext>, headers: HeaderMap) -> Result<Response> {
+    // buildcollab: monitoring endpoint security
+    let monitoring = &ctx.config.server.monitoring;
+    if let Some(denied) = guard(monitoring.metrics.enable, monitoring.token(), &headers) {
+        return Ok(denied);
+    }
     let body = crate::metrics::render(&ctx);
     Ok((
         [(
@@ -347,6 +410,175 @@ mod tests {
         assert!(text.contains("loco_uptime_seconds "));
         // Application-provided metrics are appended.
         assert!(text.contains("myapp_answer 42"));
+    }
+
+    // buildcollab: monitoring endpoint security
+    async fn monitoring_app(
+        configure: impl FnOnce(&mut loco_rs::config::Monitoring),
+    ) -> axum::Router {
+        use loco_rs::metrics::{BootTime, MetricsHook};
+        use loco_rs::server_info::{BuildInfo, ServerInfo};
+
+        let mut ctx = tests_cfg::app::get_app_context().await;
+        configure(&mut ctx.config.server.monitoring);
+        let routes = loco_rs::controller::AppRoutes::with_default_routes();
+        ctx.shared_store.insert(ServerInfo {
+            name: "test_app".to_string(),
+            version: "1.2.3".to_string(),
+            environment: ctx.environment.to_string(),
+            build: BuildInfo::current(),
+            routes: ServerInfo::routes_from(&routes),
+            custom: serde_json::Value::Null,
+        });
+        ctx.shared_store.insert(BootTime::now());
+        ctx.shared_store.insert(MetricsHook(|_| String::new()));
+        axum::Router::new()
+            .route("/_metrics", get(monitoring::metrics))
+            .route("/_server", get(monitoring::server_info))
+            .route("/_ping", get(monitoring::ping))
+            .with_state(ctx)
+    }
+
+    async fn status_of(app: &axum::Router, uri: &str, auth: Option<&str>) -> u16 {
+        let mut req = axum::http::Request::builder().uri(uri).method("GET");
+        if let Some(auth) = auth {
+            req = req.header("authorization", auth);
+        }
+        app.clone()
+            .oneshot(req.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    #[tokio::test]
+    async fn endpoints_are_open_without_a_token() {
+        let app = monitoring_app(|_| {}).await;
+        assert_eq!(status_of(&app, "/_metrics", None).await, 200);
+        assert_eq!(status_of(&app, "/_server", None).await, 200);
+    }
+
+    #[tokio::test]
+    async fn token_is_required_on_metrics_and_server_info() {
+        let app = monitoring_app(|m| m.token = Some("s3cret-token".into())).await;
+        for uri in ["/_metrics", "/_server"] {
+            // No header, wrong token, wrong scheme, empty bearer, near miss.
+            assert_eq!(status_of(&app, uri, None).await, 401, "{uri} no header");
+            assert_eq!(
+                status_of(&app, uri, Some("Bearer nope")).await,
+                401,
+                "{uri} wrong token"
+            );
+            assert_eq!(
+                status_of(&app, uri, Some("Basic s3cret-token")).await,
+                401,
+                "{uri} wrong scheme"
+            );
+            assert_eq!(
+                status_of(&app, uri, Some("Bearer ")).await,
+                401,
+                "{uri} empty"
+            );
+            assert_eq!(
+                status_of(&app, uri, Some("Bearer s3cret-token-and-more")).await,
+                401,
+                "{uri} longer token"
+            );
+            assert_eq!(
+                status_of(&app, uri, Some("Bearer s3cret-toke")).await,
+                401,
+                "{uri} prefix"
+            );
+            // Correct token (scheme is case-insensitive).
+            assert_eq!(
+                status_of(&app, uri, Some("Bearer s3cret-token")).await,
+                200,
+                "{uri} with token"
+            );
+            assert_eq!(
+                status_of(&app, uri, Some("bearer s3cret-token")).await,
+                200,
+                "{uri} lowercase scheme"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthorized_response_challenges_with_bearer() {
+        let app = monitoring_app(|m| m.token = Some("t".into())).await;
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/_metrics")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401);
+        assert_eq!(res.headers()["www-authenticate"], "Bearer");
+    }
+
+    #[tokio::test]
+    async fn blank_token_means_open() {
+        let app = monitoring_app(|m| m.token = Some("   ".into())).await;
+        assert_eq!(status_of(&app, "/_metrics", None).await, 200);
+    }
+
+    #[tokio::test]
+    async fn disabled_endpoints_answer_not_found_even_with_the_token() {
+        let app = monitoring_app(|m| {
+            m.token = Some("tok".into());
+            m.metrics.enable = false;
+        })
+        .await;
+        assert_eq!(status_of(&app, "/_metrics", None).await, 404);
+        assert_eq!(status_of(&app, "/_metrics", Some("Bearer tok")).await, 404);
+        // The other endpoint is unaffected.
+        assert_eq!(status_of(&app, "/_server", Some("Bearer tok")).await, 200);
+
+        let app = monitoring_app(|m| m.server_info.enable = false).await;
+        assert_eq!(status_of(&app, "/_server", None).await, 404);
+        assert_eq!(status_of(&app, "/_metrics", None).await, 200);
+    }
+
+    #[tokio::test]
+    async fn health_endpoints_stay_open_with_a_token() {
+        let app = monitoring_app(|m| {
+            m.token = Some("tok".into());
+            m.metrics.enable = false;
+            m.server_info.enable = false;
+        })
+        .await;
+        assert_eq!(status_of(&app, "/_ping", None).await, 200);
+    }
+
+    #[test]
+    fn token_is_redacted_in_debug_and_not_serialized() {
+        let monitoring = loco_rs::config::Monitoring {
+            token: Some("super-secret".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{monitoring:?}").contains("super-secret"));
+        assert!(!serde_json::to_string(&monitoring)
+            .unwrap()
+            .contains("super-secret"));
+    }
+
+    #[test]
+    fn monitoring_config_deserializes_with_defaults() {
+        let m: loco_rs::config::Monitoring = serde_yaml::from_str(
+            "token: abc\nmetrics: { enable: false }\nqueue_sample_interval_secs: 5",
+        )
+        .unwrap();
+        assert_eq!(m.token(), Some("abc"));
+        assert!(!m.metrics.enable);
+        assert!(m.server_info.enable);
+        assert!(m.http_metrics);
+        assert_eq!(m.queue_sample_interval_secs, 5);
+        let empty: loco_rs::config::Monitoring = serde_yaml::from_str("token: ''").unwrap();
+        assert_eq!(empty.token(), None);
     }
 
     #[cfg(not(feature = "with-db"))]

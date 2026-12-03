@@ -209,6 +209,35 @@ impl QueueProvider for SqliteQueue {
         Ok(())
     }
 
+    // buildcollab: queue metrics
+    fn supports_stats(&self) -> bool {
+        true
+    }
+
+    // buildcollab: queue metrics
+    async fn stats(&self) -> Result<Option<crate::metrics::queue::QueueStats>> {
+        let by_status: Vec<(String, i64)> =
+            sqlx::query_as("SELECT status, COUNT(*) FROM sqlt_loco_queue GROUP BY status")
+                .fetch_all(&self.pool)
+                .await?;
+        let oldest_due: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT run_at FROM sqlt_loco_queue WHERE status = 'queued' AND run_at <= CURRENT_TIMESTAMP \
+             ORDER BY run_at LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(Some(super::sql::queue_stats(by_status, oldest_due)))
+    }
+
+    // buildcollab: queue metrics
+    fn pool_stats(&self) -> Option<crate::metrics::db::PoolStats> {
+        Some(crate::metrics::db::PoolStats::from_parts(
+            self.pool.size(),
+            self.pool.num_idle(),
+            self.pool.options().get_max_connections(),
+        ))
+    }
+
     async fn get_jobs(
         &self,
         status: Option<&Vec<JobStatus>>,
@@ -2831,6 +2860,72 @@ mod tests {
 
         let err = initialize_database(&pool).await.unwrap_err().to_string();
         assert!(err.contains("'dup' appears more than once"), "{err}");
+    }
+
+    // buildcollab: queue metrics
+    #[tokio::test]
+    async fn stats_report_depth_by_status_and_the_oldest_due_age() {
+        let tree_fs = tree_fs::TreeBuilder::default().drop(true).create().unwrap();
+        let pool = init(&tree_fs.root).await;
+        initialize_database(&pool).await.unwrap();
+        let queue = build_provider(&config(&tree_fs.root)).await.unwrap();
+        assert!(queue.supports_stats());
+
+        let empty = queue.stats().await.unwrap().unwrap();
+        assert!(empty.by_status.is_empty());
+        assert_eq!(empty.oldest_queued_age_secs, None);
+
+        let due = Utc::now() - chrono::Duration::seconds(30);
+        for run_at in [due, Utc::now()] {
+            enqueue(
+                &pool,
+                "StatsJob",
+                serde_json::json!({}),
+                run_at,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        // Not due yet: counted as queued, but not part of the waiting age.
+        enqueue(
+            &pool,
+            "StatsJob",
+            serde_json::json!({}),
+            Utc::now() + chrono::Duration::hours(1),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        insert_job(&pool, "failed-1", JobStatus::Failed, 0).await;
+
+        let stats = queue.stats().await.unwrap().unwrap();
+        let count = |s: &str| {
+            stats
+                .by_status
+                .iter()
+                .find(|(status, _)| status == s)
+                .map_or(0, |(_, n)| *n)
+        };
+        assert_eq!(count("queued"), 3);
+        assert_eq!(count("failed"), 1);
+        let age = stats.oldest_queued_age_secs.expect("a due job is waiting");
+        assert!((29.0..120.0).contains(&age), "age was {age}");
+
+        // The gauge is process-global: serialize with the other test that
+        // publishes a sample.
+        let _lock = crate::metrics::queue::TEST_LOCK.lock().unwrap();
+        crate::metrics::queue::publish(&stats);
+        let out = crate::metrics::registry::registry().render();
+        assert!(out.contains("loco_queue_jobs{status=\"queued\"} 3"));
+        assert!(out.contains("loco_queue_jobs{status=\"failed\"} 1"));
+
+        let pool_stats = queue.pool_stats().expect("sqlite queue has a pool");
+        assert!(pool_stats.max >= 1);
     }
 
     async fn insert_job(pool: &SqlitePool, id: &str, status: JobStatus, age_days: i64) {

@@ -110,6 +110,15 @@ pub async fn start<H: Hooks>(
         print_banner(&boot, &server_config);
     }
 
+    // buildcollab: sample queue depth for `/_metrics` until `start` returns
+    // (the server or worker loop below ends on shutdown), which drops the guard
+    // and cancels the sampler.
+    let _queue_sampler = if boot.router.is_some() || boot.worker.is_some() {
+        crate::metrics::queue::spawn_sampler(&boot.app_context)
+    } else {
+        None
+    };
+
     let BootResult {
         router,
         worker,
@@ -148,8 +157,7 @@ pub async fn start<H: Hooks>(
             }
         }
         _ => {}
-    }
-    Ok(())
+    }    Ok(())
 }
 
 /// Waits for `shutdown` to resolve, then runs [`Hooks::on_shutdown`].
@@ -594,12 +602,6 @@ async fn setup_routes<H: Hooks>(
     app_context: &AppContext,
     initializers: &[Box<dyn Initializer>],
 ) -> Result<Router> {
-    // buildcollab: make sure the OpenTelemetry pipeline is initialized before
-    // any routes or the application's `after_routes` (which may install HTTP
-    // metrics) run, even if the app overrode `init_logger`.
-    #[cfg(feature = "otel")]
-    crate::metrics::otel::init()?;
-
     let app = H::before_routes(app_context).await?;
     let app_routes = H::routes(app_context);
 
@@ -626,6 +628,17 @@ async fn setup_routes<H: Hooks>(
 
     for initializer in initializers {
         router = initializer.after_routes(router, app_context).await?;
+    }
+
+    // buildcollab: HTTP request metrics as the outermost layer, so every
+    // request (including ones short-circuited by other middleware, and those
+    // that matched no route) is counted. Idempotent with a hand-installed
+    // `metrics::http::track`.
+    crate::metrics::register_all(app_context);
+    if app_context.config.server.monitoring.http_metrics {
+        router = router.layer(axum::middleware::from_fn(
+            crate::metrics::http::track_requests,
+        ));
     }
 
     Ok(router)

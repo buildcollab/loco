@@ -207,6 +207,35 @@ impl QueueProvider for PgQueue {
         Ok(())
     }
 
+    // buildcollab: queue metrics
+    fn supports_stats(&self) -> bool {
+        true
+    }
+
+    // buildcollab: queue metrics
+    async fn stats(&self) -> Result<Option<crate::metrics::queue::QueueStats>> {
+        let by_status: Vec<(String, i64)> =
+            sqlx::query_as("SELECT status, COUNT(*) FROM pg_loco_queue GROUP BY status")
+                .fetch_all(&self.pool)
+                .await?;
+        let oldest_due: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT run_at FROM pg_loco_queue WHERE status = 'queued' AND run_at <= NOW() \
+             ORDER BY run_at LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(Some(super::sql::queue_stats(by_status, oldest_due)))
+    }
+
+    // buildcollab: queue metrics
+    fn pool_stats(&self) -> Option<crate::metrics::db::PoolStats> {
+        Some(crate::metrics::db::PoolStats::from_parts(
+            self.pool.size(),
+            self.pool.num_idle(),
+            self.pool.options().get_max_connections(),
+        ))
+    }
+
     async fn get_jobs(
         &self,
         status: Option<&Vec<JobStatus>>,
@@ -1497,6 +1526,82 @@ mod tests {
             get_jobs(&pool, None, None).await.expect("get jobs").len(),
             14
         );
+    }
+
+    // buildcollab: queue metrics
+    #[tokio::test]
+    async fn stats_report_depth_by_status_and_the_oldest_due_age() {
+        let (pool, _container) = setup_pg_test().await;
+        let queue = PgQueue {
+            pool: pool.clone(),
+            registry: Arc::new(tokio::sync::Mutex::new(JobRegistry::new())),
+            run_opts: RunOpts {
+                num_workers: 1,
+                poll_interval_sec: 1,
+                reaper: None,
+                retention: None,
+            },
+            token: CancellationToken::new(),
+        };
+        assert!(queue.supports_stats());
+
+        let empty = queue.stats().await.unwrap().unwrap();
+        assert!(empty.by_status.is_empty());
+        assert_eq!(empty.oldest_queued_age_secs, None);
+
+        let due = Utc::now() - chrono::Duration::seconds(30);
+        for run_at in [due, Utc::now()] {
+            enqueue(
+                &pool,
+                "StatsJob",
+                serde_json::json!({}),
+                run_at,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        enqueue(
+            &pool,
+            "StatsJob",
+            serde_json::json!({}),
+            Utc::now() + chrono::Duration::hours(1),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pg_loco_queue (id, name, task_data, status, run_at) VALUES \
+             ('failed-1', 'J', '{}', 'failed', NOW())",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let stats = queue.stats().await.unwrap().unwrap();
+        let count = |s: &str| {
+            stats
+                .by_status
+                .iter()
+                .find(|(status, _)| status == s)
+                .map_or(0, |(_, n)| *n)
+        };
+        assert_eq!(count("queued"), 3);
+        assert_eq!(count("failed"), 1);
+        let age = stats.oldest_queued_age_secs.expect("a due job is waiting");
+        assert!((29.0..120.0).contains(&age), "age was {age}");
+
+        let _lock = crate::metrics::queue::TEST_LOCK.lock().unwrap();
+        crate::metrics::queue::publish(&stats);
+        let out = crate::metrics::registry::registry().render();
+        assert!(out.contains("loco_queue_jobs{status=\"queued\"} 3"));
+
+        let pool_stats = queue.pool_stats().expect("pg queue has a pool");
+        assert!(pool_stats.max >= 1);
     }
 
     #[tokio::test]

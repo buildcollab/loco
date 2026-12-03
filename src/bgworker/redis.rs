@@ -142,6 +142,13 @@ impl JobRegistry {
 
                     if let Some((job, queue_name)) = job_opt {
                         debug!(job_id = job.id, name = job.name, "working on job");
+                        // buildcollab: queue metrics
+                        crate::metrics::queue::record_wait(
+                            &job.name,
+                            (chrono::Utc::now() - job.run_at)
+                                .to_std()
+                                .unwrap_or_default(),
+                        );
                         if let Some(handler) = handlers.get(&job.name) {
                             match handler(job.id.clone(), job.data.clone()).await {
                                 Ok(()) => {

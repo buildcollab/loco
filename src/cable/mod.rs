@@ -100,6 +100,8 @@ impl Cable {
     /// Backend-specific transport errors propagate from the underlying
     /// provider.
     pub async fn publish(&self, topic: &str, payload: Bytes) -> Result<()> {
+        // buildcollab: cable metrics
+        crate::metrics::cable::record_publish(topic);
         self.0.publish(topic, payload).await
     }
 
