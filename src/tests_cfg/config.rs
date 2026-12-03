@@ -68,6 +68,8 @@ pub fn test_config() -> Config {
         #[cfg(not(feature = "cache_inmem"))]
         cache: config::CacheConfig::Null,
         storage: config::StorageConfig::Null,
+        // buildcollab: OTLP trace export
+        telemetry: config::Telemetry::default(),
     }
 }
 

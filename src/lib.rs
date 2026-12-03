@@ -28,7 +28,7 @@ pub mod schema;
 #[cfg(all(feature = "db-sqlite", any(feature = "with-db", feature = "worker")))]
 pub(crate) mod sqlite_pragmas;
 mod tera;
-#[cfg(any(feature = "agui", feature = "redis_tls"))]
+#[cfg(any(feature = "agui", feature = "redis_tls", feature = "otel"))]
 mod tls_provider;
 
 #[cfg(feature = "agui")]
@@ -57,6 +57,9 @@ pub mod notifications;
 pub mod scheduler;
 pub mod server_info;
 pub mod task;
+// buildcollab: OTLP trace export
+#[cfg(feature = "otel")]
+pub mod telemetry;
 #[cfg(feature = "testing-core")]
 pub mod testing;
 #[cfg(feature = "testing-core")]

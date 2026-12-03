@@ -102,21 +102,73 @@ static NONBLOCKING_WORK_GUARD_KEEP: OnceLock<WorkerGuard> = OnceLock::new();
 /// Fails if cannot initialize logger or set up an appender (in case the option
 /// is enabled)
 pub fn init<H: Hooks>(config: &config::Logger) -> Result<()> {
-    init_for_app(H::app_name(), config)
+    init_for_app(H::app_name(), config, None)
+}
+
+/// Like [`init`], plus OTLP trace export (feature `otel`).
+///
+/// When `telemetry.traces.enable` is set, the exporter's `tracing` layer joins
+/// the log layers, so an app gets traces without overriding
+/// [`Hooks::init_logger`]. The CLI calls this instead of [`init`].
+///
+/// # Errors
+/// Fails if the logger or the trace exporter cannot be set up.
+// buildcollab: OTLP trace export
+pub fn init_context<H: Hooks>(ctx: &crate::app::AppContext) -> Result<()> {
+    let version = H::app_version();
+    let environment = ctx.environment.to_string();
+    init_for_app(
+        H::app_name(),
+        &ctx.config.logger,
+        Some(TelemetryInit {
+            config: &ctx.config.telemetry,
+            version: &version,
+            environment: &environment,
+        }),
+    )
+}
+
+/// What [`init_for_app`] needs to set up trace export.
+// buildcollab: OTLP trace export
+struct TelemetryInit<'a> {
+    config: &'a config::Telemetry,
+    version: &'a str,
+    environment: &'a str,
 }
 
 // The body lives outside the generic so each app does not compile its own
 // copy of the subscriber stack.
-fn init_for_app(app_name: &str, config: &config::Logger) -> Result<()> {
+fn init_for_app(
+    app_name: &str,
+    config: &config::Logger,
+    telemetry: Option<TelemetryInit<'_>>,
+) -> Result<()> {
     let mut layers: Vec<Box<dyn Layer<Registry> + Sync + Send>> = Vec::new();
 
-    // buildcollab: initialize the OpenTelemetry meter provider and bridge
-    // `tracing` metric events into it via a `MetricsLayer`.
-    #[cfg(feature = "otel")]
-    {
-        crate::metrics::otel::init()?;
-        if let Some(otel_layer) = crate::metrics::otel::tracing_layer() {
-            layers.push(otel_layer);
+    // buildcollab: OTLP trace export. A `tracing` layer feeding the tracer
+    // provider; the env filter below decides which spans reach it.
+    if let Some(telemetry) = telemetry {
+        #[cfg(feature = "otel")]
+        if let Some(layer) = crate::telemetry::init(
+            telemetry.config,
+            crate::telemetry::AppInfo {
+                name: app_name,
+                version: telemetry.version,
+                environment: telemetry.environment,
+            },
+        )? {
+            layers.push(layer);
+        }
+        #[cfg(not(feature = "otel"))]
+        {
+            let _ = (telemetry.version, telemetry.environment);
+            if telemetry.config.traces.enable {
+                // No subscriber yet, so `tracing::warn!` would go nowhere.
+                eprintln!(
+                    "warning: telemetry.traces.enable is set but loco-rs was built without the \
+                     `otel` feature; no traces will be exported"
+                );
+            }
         }
     }
 

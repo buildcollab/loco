@@ -44,6 +44,7 @@ mod notifications;
 mod queue;
 mod server;
 mod storage;
+mod telemetry;
 mod template;
 mod webhooks;
 
@@ -60,6 +61,7 @@ pub use notifications::*;
 pub use queue::*;
 pub use server::*;
 pub use storage::*;
+pub use telemetry::*;
 pub use webhooks::*;
 
 use crate::{environment::Environment, scheduler, Error, Result};
@@ -84,6 +86,10 @@ pub struct Config {
     pub cache: CacheConfig,
     #[serde(default)]
     pub storage: StorageConfig,
+    /// OpenTelemetry trace export (`telemetry:`); needs the `otel` feature.
+    // buildcollab: OTLP trace export
+    #[serde(default)]
+    pub telemetry: Telemetry,
     pub queue: Option<QueueConfig>,
     /// Realtime pub/sub ("cable") backend used by WebSocket / SSE channels.
     /// When `None`, no cable provider is created and `AppContext.cable` is

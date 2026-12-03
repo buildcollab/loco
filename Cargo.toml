@@ -188,15 +188,18 @@ agui = [
 ]
 # A2A (Agent2Agent) protocol interface for `agui` agents, built on a2a-rs.
 a2a = ["agui", "with-db", "auth", "dep:a2a", "dep:a2a-server", "dep:a2a-client"]
-# OpenTelemetry metrics bridged from `tracing`, exported for Prometheus on
-# `/_metrics`. Off by default; `metrics::http` / `metrics::runtime` need no
-# feature.
+# OpenTelemetry trace export over OTLP/HTTP (`telemetry:` config). Metrics are
+# not exported through OpenTelemetry: they are pull-based on `/_metrics`
+# (`metrics::registry`, no feature needed). `dep:reqwest013` +
+# `dep:rustls` put the exporter's HTTP client on Loco's one TLS provider (ring,
+# `src/tls_provider.rs`) so `https://` endpoints work without an aws-lc build.
 otel = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
-    "dep:opentelemetry-prometheus",
+    "dep:opentelemetry-otlp",
     "dep:tracing-opentelemetry",
-    "dep:prometheus",
+    "dep:reqwest013",
+    "dep:rustls",
 ]
 
 [dependencies]
@@ -346,9 +349,12 @@ reqwest013 = { package = "reqwest", version = "0.13.4", default-features = false
 ], optional = true }
 opentelemetry = { version = "0.32.0", optional = true }
 opentelemetry_sdk = { version = "0.32.1", optional = true }
-opentelemetry-prometheus = { version = "0.32.0", optional = true }
+opentelemetry-otlp = { version = "0.32.0", default-features = false, features = [
+    "http-proto",
+    "trace",
+    "reqwest-blocking-client",
+], optional = true }
 tracing-opentelemetry = { version = "0.33.0", optional = true }
-prometheus = { version = "0.14.0", optional = true }
 
 [workspace.dependencies]
 tera = { version = "2.1", features = ["glob_fs"] }

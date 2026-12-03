@@ -157,7 +157,11 @@ pub async fn start<H: Hooks>(
             }
         }
         _ => {}
-    }    Ok(())
+    }
+    // buildcollab: flush spans still buffered by the OTLP exporter.
+    #[cfg(feature = "otel")]
+    crate::telemetry::shutdown().await;
+    Ok(())
 }
 
 /// Waits for `shutdown` to resolve, then runs [`Hooks::on_shutdown`].

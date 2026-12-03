@@ -780,7 +780,7 @@ pub async fn playground<H: Hooks>() -> crate::Result<AppContext> {
     let app_context = create_context::<H>(&environment, config).await?;
 
     if !H::init_logger(&app_context)? {
-        logger::init::<H>(&app_context.config.logger)?;
+        logger::init_context::<H>(&app_context)?;
     }
 
     Ok(app_context)
@@ -838,7 +838,7 @@ pub async fn main<H: Hooks, M: MigratorTrait>() -> crate::Result<()> {
     let app_context = create_context::<H>(&environment, config).await?;
 
     if !H::init_logger(&app_context)? {
-        logger::init::<H>(&app_context.config.logger)?;
+        logger::init_context::<H>(&app_context)?;
     }
 
     let task_span = create_root_span(&environment);
@@ -915,7 +915,11 @@ async fn dispatch_common<H: Hooks>(
         }
         Commands::Task { name, params } => {
             let vars = task::Vars::from_args(params);
-            run_task::<H>(&app_context, name.as_ref(), &vars).await?;
+            let result = run_task::<H>(&app_context, name.as_ref(), &vars).await;
+            // buildcollab: flush spans still buffered by the OTLP exporter.
+            #[cfg(feature = "otel")]
+            crate::telemetry::shutdown().await;
+            result?;
         }
         #[cfg(feature = "worker")]
         Commands::Jobs { command } => {
@@ -1019,7 +1023,7 @@ pub async fn main<H: Hooks>() -> crate::Result<()> {
     let app_context = create_context::<H>(&environment, config).await?;
 
     if !H::init_logger(&app_context)? {
-        logger::init::<H>(&app_context.config.logger)?;
+        logger::init_context::<H>(&app_context)?;
     }
 
     let task_span = create_root_span(&environment);
