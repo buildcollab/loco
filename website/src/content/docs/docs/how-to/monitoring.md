@@ -50,3 +50,14 @@ async fn after_routes(router: AxumRouter, ctx: &AppContext) -> Result<AxumRouter
 ```
 
 `metrics::http` counts requests, times them in a histogram and tracks requests in flight, labelled by method, matched route template (`/users/{id}`, so label cardinality stays bounded) and status. `metrics::runtime` reports Tokio worker count, alive tasks and the global queue depth. Neither adds a dependency. For richer metrics, render your own registry from the hook, or use the `otel` feature.
+
+## OpenTelemetry (`otel` feature)
+
+Enable the `otel` feature to route metrics through OpenTelemetry. Loco builds a meter provider with a Prometheus pull exporter at startup and renders its registry on `/_metrics`, after the core metrics and before your `Hooks::metrics` output. It also installs a `tracing` layer, so ordinary events become metrics:
+
+```rust
+tracing::info!(monotonic_counter.orders_placed = 1_u64, tier = "pro");
+tracing::info!(histogram.job_duration_seconds = elapsed.as_secs_f64());
+```
+
+For HTTP metrics on native instruments, install `loco_rs::metrics::otel::HttpMetrics` and the `loco_rs::metrics::otel::track` middleware in `after_routes`, the same way as `metrics::http` above. Do not use both: they report overlapping series.

@@ -173,6 +173,16 @@ cable_pgmq = ["cable", "with-db", "db-postgres", "dep:pgmq"]
 # the same ring-based rustls as the Redis worker and cache; cable adds no TLS
 # provider of its own.
 cable_redis = ["cable", "dep:redis", "redis/connection-manager"]
+# OpenTelemetry metrics bridged from `tracing`, exported for Prometheus on
+# `/_metrics`. Off by default; `metrics::http` / `metrics::runtime` need no
+# feature.
+otel = [
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-prometheus",
+    "dep:tracing-opentelemetry",
+    "dep:prometheus",
+]
 
 [dependencies]
 loco-gen = { version = "1.4.0", path = "./loco-gen", optional = true }
@@ -307,6 +317,11 @@ notify = "8.1.0"
 
 # --- buildcollab fork additions ---
 pgmq = { version = "0.33", optional = true }
+opentelemetry = { version = "0.32.0", optional = true }
+opentelemetry_sdk = { version = "0.32.1", optional = true }
+opentelemetry-prometheus = { version = "0.32.0", optional = true }
+tracing-opentelemetry = { version = "0.33.0", optional = true }
+prometheus = { version = "0.14.0", optional = true }
 
 [workspace.dependencies]
 tera = { version = "2.1", features = ["glob_fs"] }

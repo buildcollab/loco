@@ -110,6 +110,16 @@ pub fn init<H: Hooks>(config: &config::Logger) -> Result<()> {
 fn init_for_app(app_name: &str, config: &config::Logger) -> Result<()> {
     let mut layers: Vec<Box<dyn Layer<Registry> + Sync + Send>> = Vec::new();
 
+    // buildcollab: initialize the OpenTelemetry meter provider and bridge
+    // `tracing` metric events into it via a `MetricsLayer`.
+    #[cfg(feature = "otel")]
+    {
+        crate::metrics::otel::init()?;
+        if let Some(otel_layer) = crate::metrics::otel::tracing_layer() {
+            layers.push(otel_layer);
+        }
+    }
+
     if let Some(file_appender_config) = config.file_appender.as_ref()
         && file_appender_config.enable
     {
