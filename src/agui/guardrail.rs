@@ -125,11 +125,13 @@ mod tests {
             input_tokens: 60,
             output_tokens: 60,
             cached_tokens: 0,
+            cache_write_tokens: 0,
         };
         let under = Usage {
             input_tokens: 10,
             output_tokens: 10,
             cached_tokens: 0,
+            cache_write_tokens: 0,
         };
         assert!(b.check(None, &over).await.is_err());
         assert!(b.check(None, &under).await.is_ok());

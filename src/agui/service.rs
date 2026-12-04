@@ -15,6 +15,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::agent::AgentCtx;
+use super::anthropic::AnthropicProvider;
 use super::entities::{context_items, conversations};
 use super::provider::{Provider, RigProvider, StubProvider};
 use crate::app::AppContext;
@@ -25,8 +26,9 @@ use crate::{Error, Result};
 /// `default_model` (usually the agent's declared model) when config does not
 /// override it.
 ///
-/// Returns a boxed [`Provider`] so the concrete backend (real
-/// [`RigProvider`] or the network-free [`StubProvider`], selected by
+/// Returns a boxed [`Provider`] so the concrete backend (an OpenAI-compatible
+/// [`RigProvider`], the native [`AnthropicProvider`] for `kind: anthropic`, or
+/// the network-free [`StubProvider`], selected by
 /// `agui.provider.kind`) is a config decision, not a compile-time one — a test
 /// or local-dev config can set `kind: stub` to drive the exact production
 /// run-loop with no API key or network.
@@ -46,6 +48,11 @@ pub fn provider(ctx: &AppContext, default_model: &str) -> Box<dyn Provider> {
                 .default_model
                 .clone()
                 .unwrap_or_else(|| default_model.to_string());
+            if matches!(cfg.provider, ProviderConfig::Anthropic(_)) {
+                // Same config, same key: a copy of the app context with a
+                // different `agui.provider.api_key` yields that key here.
+                return Box::new(AnthropicProvider::from_config(&cfg.provider, model));
+            }
             Box::new(RigProvider::from_config(&cfg.provider, model))
         }
         None => Box::new(RigProvider::new(

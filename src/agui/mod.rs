@@ -16,8 +16,9 @@
 //!   (its JSON form is the AG-UI event shape).
 //! - [`protocol`] — AG-UI request bodies + message-part builders.
 //! - [`provider`] — the [`provider::Provider`] LLM abstraction, an
-//!   OpenRouter-backed [`provider::RigProvider`], and a network-free
-//!   [`provider::StubProvider`].
+//!   OpenRouter-backed [`provider::RigProvider`], a network-free
+//!   [`provider::StubProvider`], and (in [`anthropic`]) the native Claude
+//!   [`anthropic::AnthropicProvider`].
 //! - [`transport`] — an [`transport::EventSink`] plus the SSE response builder
 //!   and a `spawn_and_stream` convenience.
 //! - [`runtime`] — the reusable [`runtime::run_turn`] / [`runtime::resume`]
@@ -83,6 +84,7 @@
 #![allow(clippy::pedantic, clippy::nursery)]
 
 pub mod agent;
+pub mod anthropic;
 pub mod artifact;
 pub mod context;
 pub mod eval;
@@ -169,6 +171,7 @@ pub use worker::{
 };
 // Re-exported so generated app code can build cancellation tokens / run hubs
 // without adding `tokio-util` as a direct dependency.
+pub use anthropic::{AnthropicConfig, AnthropicProvider, AnthropicStreamAssembler};
 pub use protocol::{
     part_citation, part_image, part_text, part_thinking, part_tool_result, part_tool_use,
     AguiEvent, Interrupt, ResumeItem, ResumePayload, RunAgentInput, RunOutcome,

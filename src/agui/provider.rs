@@ -47,11 +47,23 @@ pub enum AgentDelta {
 }
 
 /// Token accounting for a turn.
+///
+/// What `input_tokens` covers depends on the provider. The OpenAI-compatible
+/// provider reports `prompt_tokens`, which already includes `cached_tokens`.
+/// The Anthropic provider reports `input_tokens` as the Messages API does: only
+/// the input that was neither read from nor written to the prompt cache, so
+/// the whole prompt is `input_tokens + cached_tokens + cache_write_tokens`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
     pub input_tokens: i64,
     pub output_tokens: i64,
+    /// Input tokens read from the prompt cache.
     pub cached_tokens: i64,
+    /// Input tokens written to the prompt cache (Anthropic
+    /// `cache_creation_input_tokens`). Always 0 for OpenAI-compatible
+    /// providers. Defaults to 0 when reading JSON stored before this field.
+    #[serde(default)]
+    pub cache_write_tokens: i64,
 }
 
 impl Usage {
@@ -60,6 +72,7 @@ impl Usage {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
         self.cached_tokens += other.cached_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
     }
 }
 
@@ -95,6 +108,16 @@ pub struct ChatMessage {
     pub content: String,
     pub tool_calls: Vec<ToolCallReq>,
     pub tool_call_id: Option<String>,
+    /// For a `tool` message: the tool failed or was denied. Used by providers
+    /// that mark failed results (Anthropic `is_error`); ignored by others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
+    /// The provider's own content blocks for an assistant message, kept so they
+    /// can be sent back exactly as received (Anthropic thinking blocks must
+    /// round-trip unchanged within a run). Opaque to the runtime; providers
+    /// that do not use it ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_content: Option<Value>,
 }
 
 impl ChatMessage {
@@ -106,6 +129,8 @@ impl ChatMessage {
             content: content.to_string(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            is_error: false,
+            raw_content: None,
         }
     }
 
@@ -117,8 +142,26 @@ impl ChatMessage {
             content: content.to_string(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.to_string()),
+            is_error: false,
+            raw_content: None,
         }
     }
+
+    /// A `tool` result message for a call that ended with `status` (the status
+    /// recorded for the tool call: `success`, `error`, `denied`, ...).
+    #[must_use]
+    pub fn tool_result_with_status(tool_call_id: &str, content: &str, status: &str) -> Self {
+        Self {
+            is_error: status_is_error(status),
+            ..Self::tool_result(tool_call_id, content)
+        }
+    }
+}
+
+/// Whether a tool-call status (`success`, `error`, `denied`, ...) is a failure.
+#[must_use]
+pub fn status_is_error(status: &str) -> bool {
+    !matches!(status, "success" | "ok")
 }
 
 /// Rebuild the provider-facing history from persisted AG-UI message `parts`.
@@ -180,7 +223,12 @@ pub fn history_from_parts(
                         c.as_str()
                             .map_or_else(|| c.to_string(), ToString::to_string)
                     });
-                    tool_results.push(ChatMessage::tool_result(id, &content));
+                    let mut result = ChatMessage::tool_result(id, &content);
+                    result.is_error = part
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(status_is_error);
+                    tool_results.push(result);
                 }
                 _ => {}
             }
@@ -192,6 +240,8 @@ pub fn history_from_parts(
             content: text,
             tool_calls,
             tool_call_id: None,
+            is_error: false,
+            raw_content: None,
         });
         out.append(&mut tool_results);
     }
@@ -209,6 +259,11 @@ pub enum TurnOutcome {
         calls: Vec<ToolCallReq>,
         usage: Usage,
         partial_text: String,
+        /// The provider's own content blocks for this turn, to be stored on the
+        /// assistant history message as [`ChatMessage::raw_content`]. `None`
+        /// for providers that rebuild the message from `partial_text` and
+        /// `calls`.
+        raw_content: Option<Value>,
     },
 }
 
@@ -362,7 +417,7 @@ fn messages_to_json(system: &str, history: &[ChatMessage], cache_system: bool) -
 
 /// Interpret a message's stored `content`: a JSON array (a multimodal payload)
 /// is forwarded as structured content; anything else is plain text.
-fn content_value(content: &str) -> Value {
+pub(crate) fn content_value(content: &str) -> Value {
     if content.trim_start().starts_with('[')
         && let Ok(v @ Value::Array(_)) = serde_json::from_str::<Value>(content)
     {
@@ -556,6 +611,7 @@ impl StreamAssembler {
                 calls,
                 usage,
                 partial_text: text,
+                raw_content: None,
             }
         }
     }
@@ -572,7 +628,7 @@ fn extract_reasoning(v: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn parse_args(raw: &str) -> Value {
+pub(crate) fn parse_args(raw: &str) -> Value {
     if raw.trim().is_empty() {
         return json!({});
     }
@@ -592,6 +648,7 @@ fn parse_usage(v: &Value) -> Usage {
             .and_then(Value::as_i64)
             .unwrap_or(0),
         cached_tokens: cached,
+        cache_write_tokens: 0,
     }
 }
 
@@ -756,6 +813,8 @@ impl RigProvider {
             // `Stub` never reaches here — `service::provider` builds a
             // `StubProvider` for it before constructing a `RigProvider`.
             ProviderConfig::Stub(_) => settings.base_url.clone(),
+            // `Anthropic` builds an `AnthropicProvider` (see `service::provider`).
+            ProviderConfig::Anthropic(_) => settings.base_url.clone(),
         };
         Self::new(settings.api_key.clone(), base_url, model)
     }
@@ -889,56 +948,71 @@ impl RigProvider {
         req
     }
 
-    /// Send the request, retrying transient failures (429 / 5xx / connect /
-    /// timeout) with exponential backoff. Returns the successful (2xx) response;
-    /// safe for streaming because retries happen before any body is read.
+    /// Send the request, retrying transient failures (see [`send_with_retry`]).
     async fn send_with_retry(
         &self,
         body: &Value,
         timeout: Option<Duration>,
         streaming: bool,
     ) -> Result<reqwest013::Response> {
-        let mut attempt: u32 = 0;
-        loop {
-            debug!(
-                target: "loco_rs::agui",
-                model = %self.model, streaming, attempt, "provider request"
-            );
-            match self.prepare(body, timeout).send().await {
-                Ok(resp) if resp.status().is_success() => return Ok(resp),
-                Ok(resp) => {
-                    let status = resp.status();
-                    let retry_after = parse_retry_after(&resp);
-                    let text = resp.text().await.unwrap_or_default();
-                    if is_retryable_status(status) && attempt < self.config.max_retries as u32 {
-                        let delay = retry_after.unwrap_or_else(|| backoff_delay(attempt));
-                        warn!(
-                            target: "loco_rs::agui",
-                            %status, attempt, backoff_ms = delay.as_millis() as u64,
-                            "provider retry (status)"
-                        );
-                        tokio::time::sleep(delay).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(Error::Message(format!(
-                        "provider returned {status}: {text}"
-                    )));
+        send_with_retry(&self.model, streaming, self.config.max_retries, || {
+            self.prepare(body, timeout)
+        })
+        .await
+    }
+}
+
+/// Send a request, retrying transient failures (429 / 5xx including 529 /
+/// connect / timeout) with exponential backoff, or the server's `Retry-After`
+/// when it sends one. `build` makes a fresh request for each attempt. Returns
+/// the successful (2xx) response; safe for streaming because retries happen
+/// before any body is read. Shared by every HTTP provider.
+pub(crate) async fn send_with_retry(
+    model: &str,
+    streaming: bool,
+    max_retries: usize,
+    build: impl Fn() -> reqwest013::RequestBuilder,
+) -> Result<reqwest013::Response> {
+    let mut attempt: u32 = 0;
+    loop {
+        debug!(
+            target: "loco_rs::agui",
+            model = %model, streaming, attempt, "provider request"
+        );
+        match build().send().await {
+            Ok(resp) if resp.status().is_success() => return Ok(resp),
+            Ok(resp) => {
+                let status = resp.status();
+                let retry_after = parse_retry_after(&resp);
+                let text = resp.text().await.unwrap_or_default();
+                if is_retryable_status(status) && attempt < max_retries as u32 {
+                    let delay = retry_after.unwrap_or_else(|| backoff_delay(attempt));
+                    warn!(
+                        target: "loco_rs::agui",
+                        %status, attempt, backoff_ms = delay.as_millis() as u64,
+                        "provider retry (status)"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
                 }
-                Err(e) => {
-                    if is_retryable_err(&e) && attempt < self.config.max_retries as u32 {
-                        let delay = backoff_delay(attempt);
-                        warn!(
-                            target: "loco_rs::agui",
-                            error = %e, attempt, backoff_ms = delay.as_millis() as u64,
-                            "provider retry (transport)"
-                        );
-                        tokio::time::sleep(delay).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(Error::Message(format!("provider request failed: {e}")));
+                return Err(Error::Message(format!(
+                    "provider returned {status}: {text}"
+                )));
+            }
+            Err(e) => {
+                if is_retryable_err(&e) && attempt < max_retries as u32 {
+                    let delay = backoff_delay(attempt);
+                    warn!(
+                        target: "loco_rs::agui",
+                        error = %e, attempt, backoff_ms = delay.as_millis() as u64,
+                        "provider retry (transport)"
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
                 }
+                return Err(Error::Message(format!("provider request failed: {e}")));
             }
         }
     }
@@ -1079,7 +1153,7 @@ impl Provider for RigProvider {
 /// newline has arrived) means a multi-byte codepoint split across two network
 /// chunks is never corrupted — the fix for the prior per-chunk `from_utf8_lossy`.
 /// Any trailing partial line stays buffered for the next chunk.
-fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
+pub(crate) fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
     let mut lines = Vec::new();
     while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
         let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
@@ -1090,17 +1164,17 @@ fn drain_lines(buf: &mut Vec<u8>) -> Vec<String> {
 }
 
 /// Whether an HTTP status is worth retrying (rate limit or server error).
-fn is_retryable_status(status: reqwest013::StatusCode) -> bool {
+pub(crate) fn is_retryable_status(status: reqwest013::StatusCode) -> bool {
     status == reqwest013::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
 /// Whether a transport error is transient (connect/timeout/request-send).
-fn is_retryable_err(e: &reqwest013::Error) -> bool {
+pub(crate) fn is_retryable_err(e: &reqwest013::Error) -> bool {
     e.is_connect() || e.is_timeout() || e.is_request()
 }
 
 /// Exponential backoff with light jitter: ~0.5s, 1s, 2s, … capped at 8s.
-fn backoff_delay(attempt: u32) -> Duration {
+pub(crate) fn backoff_delay(attempt: u32) -> Duration {
     let base_ms = 500u64.saturating_mul(1u64 << attempt.min(4));
     let capped = base_ms.min(8_000);
     // Cheap deterministic-ish jitter (0..128ms) from the system clock nanos.
@@ -1112,7 +1186,7 @@ fn backoff_delay(attempt: u32) -> Duration {
 }
 
 /// Parse a `Retry-After` header (delta-seconds form) into a duration.
-fn parse_retry_after(resp: &reqwest013::Response) -> Option<Duration> {
+pub(crate) fn parse_retry_after(resp: &reqwest013::Response) -> Option<Duration> {
     resp.headers()
         .get(reqwest013::header::RETRY_AFTER)?
         .to_str()
@@ -1124,7 +1198,7 @@ fn parse_retry_after(resp: &reqwest013::Response) -> Option<Duration> {
 }
 
 /// Extract the [`Usage`] from an outcome (for logging only).
-fn outcome_usage(outcome: &TurnOutcome) -> &Usage {
+pub(crate) fn outcome_usage(outcome: &TurnOutcome) -> &Usage {
     match outcome {
         TurnOutcome::Final { usage, .. } | TurnOutcome::Tools { usage, .. } => usage,
     }
@@ -1186,6 +1260,7 @@ fn parse_non_streaming(v: &Value) -> Result<TurnOutcome> {
             calls,
             usage,
             partial_text: text,
+            raw_content: None,
         });
     }
 
@@ -1290,7 +1365,7 @@ impl Provider for StubProvider {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
-                    cached_tokens: 0,
+                    ..Usage::default()
                 },
             },
             Plan::Tool { id, name, args } => TurnOutcome::Tools {
@@ -1302,9 +1377,10 @@ impl Provider for StubProvider {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
-                    cached_tokens: 0,
+                    ..Usage::default()
                 },
                 partial_text: String::new(),
+                raw_content: None,
             },
         })
     }
@@ -1319,7 +1395,7 @@ impl Provider for StubProvider {
         let usage = Usage {
             input_tokens: 1,
             output_tokens: 1,
-            cached_tokens: 0,
+            ..Usage::default()
         };
         let send = |d: AgentDelta| async {
             tx.send(d)
@@ -1367,6 +1443,7 @@ impl Provider for StubProvider {
                     }],
                     usage,
                     partial_text: String::new(),
+                    raw_content: None,
                 })
             }
         }

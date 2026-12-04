@@ -206,6 +206,7 @@ async fn sample_payload_has_every_family() {
             input_tokens: 1200,
             output_tokens: 310,
             cached_tokens: 800,
+            cache_write_tokens: 0,
         }),
     );
     m_agui::record_tool("search_docs", Duration::from_millis(120), true);

@@ -14,7 +14,7 @@
 //! `outcome` is `success`, `error`, `cancelled` or `interrupted` for runs
 //! (`interrupted`: paused for human approval; the resumed run counts again),
 //! and `ok`, `error` or `cancelled` for LLM requests and tool calls. `kind`
-//! is `input`, `output` or `cached`. A tool name the model invented, which is
+//! is `input`, `output`, `cached` or `cache_write`. A tool name the model invented, which is
 //! not among the run's tool specs, is labelled `unknown`.
 //!
 //! Recorded by the run loop in [`crate::agui::runtime`]; nothing to wire up.
@@ -70,7 +70,7 @@ static LLM_DURATION: LazyLock<Arc<Histogram>> = LazyLock::new(|| {
 static TOKENS: LazyLock<Arc<Counter>> = LazyLock::new(|| {
     registry().counter(
         "loco_agui_tokens_total",
-        "LLM tokens, by model and kind (input, output, cached).",
+        "LLM tokens, by model and kind (input, output, cached, cache_write).",
         &["model", "kind"],
     )
 });
@@ -186,6 +186,7 @@ pub fn record_llm(model: &str, elapsed: Duration, outcome: &str, usage: Option<&
             ("input", u.input_tokens),
             ("output", u.output_tokens),
             ("cached", u.cached_tokens),
+            ("cache_write", u.cache_write_tokens),
         ] {
             if let Ok(n) = u64::try_from(n)
                 && n > 0
@@ -217,6 +218,7 @@ mod tests {
                 input_tokens: 120,
                 output_tokens: 30,
                 cached_tokens: 0,
+                cache_write_tokens: 0,
             }),
         );
         let out = registry().render();

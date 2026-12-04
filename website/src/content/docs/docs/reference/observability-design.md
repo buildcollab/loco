@@ -59,7 +59,7 @@ Label rules, enforced in the registry: `path` is the route template only, and un
 | `loco_agui_runs_total`, `loco_agui_run_duration_seconds` | counter, histogram | agent, outcome | loco (new) |
 | `loco_agui_runs_active` | gauge | | loco (new) |
 | `loco_agui_llm_requests_total`, `loco_agui_llm_request_duration_seconds` | counter, histogram | model, outcome | loco (new) |
-| `loco_agui_tokens_total` | counter | model, kind=input\|output\|cached | loco (new) |
+| `loco_agui_tokens_total` | counter | model, kind=input\|output\|cached\|cache_write | loco (new) |
 | `loco_agui_tool_calls_total`, `loco_agui_tool_duration_seconds` | counter, histogram | tool, outcome | loco (new) |
 | `loco_cable_connections`, `loco_cable_messages_total` | gauge, counter | channel | loco (new) |
 | `portal_agui_cost_usd_total` | counter | model | portal (new) |
@@ -420,7 +420,7 @@ loco_agui_runs_active 0
 # HELP loco_agui_runs_total Agent runs finished, by agent and outcome.
 # TYPE loco_agui_runs_total counter
 loco_agui_runs_total{agent="support",outcome="success"} 1
-# HELP loco_agui_tokens_total LLM tokens, by model and kind (input, output, cached).
+# HELP loco_agui_tokens_total LLM tokens, by model and kind (input, output, cached, cache_write).
 # TYPE loco_agui_tokens_total counter
 loco_agui_tokens_total{model="claude-sonnet",kind="cached"} 800
 loco_agui_tokens_total{model="claude-sonnet",kind="input"} 1200

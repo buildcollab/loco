@@ -709,8 +709,14 @@ where
                         content: String::new(),
                         tool_calls: vec![display_call.clone()],
                         tool_call_id: None,
+                        is_error: false,
+                        raw_content: None,
                     });
-                    history.push(ChatMessage::tool_result(&display_call.id, &res.to_string()));
+                    history.push(ChatMessage::tool_result_with_status(
+                        &display_call.id,
+                        &res.to_string(),
+                        status,
+                    ));
                     run_loop(
                         store,
                         &exec,
@@ -807,8 +813,14 @@ where
                 content: String::new(),
                 tool_calls: vec![call.clone()],
                 tool_call_id: None,
+                is_error: false,
+                raw_content: None,
             });
-            history.push(ChatMessage::tool_result(&call.id, &result.to_string()));
+            history.push(ChatMessage::tool_result_with_status(
+                &call.id,
+                &result.to_string(),
+                status,
+            ));
 
             run_loop(
                 store,
@@ -1041,6 +1053,7 @@ where
                 calls,
                 usage,
                 partial_text,
+                raw_content,
             } => {
                 total_usage.add(&usage);
                 if !partial_text.is_empty() {
@@ -1053,6 +1066,9 @@ where
                     content: partial_text.clone(),
                     tool_calls: calls.clone(),
                     tool_call_id: None,
+                    is_error: false,
+                    // The provider's own blocks (e.g. thinking) go back unchanged.
+                    raw_content,
                 });
 
                 for call in &calls {
@@ -1088,7 +1104,11 @@ where
                             .await?;
                             parts.push(part_tool_use(&call.id, &call.name, &call.arguments));
                             parts.push(part_tool_result(&call.id, "denied", &denied));
-                            history.push(ChatMessage::tool_result(&call.id, &denied.to_string()));
+                            history.push(ChatMessage::tool_result_with_status(
+                                &call.id,
+                                &denied.to_string(),
+                                "denied",
+                            ));
                             continue;
                         }
                         // Force the human-approval path regardless of ToolKind.
@@ -1233,7 +1253,11 @@ where
                     .await?;
                     parts.push(part_tool_use(&call.id, &call.name, &call.arguments));
                     parts.push(part_tool_result(&call.id, status, &result));
-                    history.push(ChatMessage::tool_result(&call.id, &result.to_string()));
+                    history.push(ChatMessage::tool_result_with_status(
+                        &call.id,
+                        &result.to_string(),
+                        status,
+                    ));
                 }
                 // Loop again to let the model react to the tool results.
             }
@@ -1433,7 +1457,11 @@ where
     .await?;
     parts.push(part_tool_use(&call.id, &call.name, &call.arguments));
     parts.push(part_tool_result(&call.id, status, result));
-    history.push(ChatMessage::tool_result(&call.id, &result.to_string()));
+    history.push(ChatMessage::tool_result_with_status(
+        &call.id,
+        &result.to_string(),
+        status,
+    ));
     Ok(())
 }
 
@@ -1991,6 +2019,106 @@ mod tests {
         assert_eq!(store.status(), "idle");
     }
 
+    /// The model's own content blocks (e.g. thinking) reach the next request
+    /// unchanged, and a failed tool's result is flagged as an error.
+    #[tokio::test]
+    async fn raw_content_and_tool_errors_reach_the_next_turn() {
+        struct Recording {
+            seen: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for Recording {
+            fn model_id(&self) -> String {
+                "rec".to_string()
+            }
+            async fn run_turn(
+                &self,
+                _s: &str,
+                _h: &[ChatMessage],
+                _t: &[ToolSpec],
+            ) -> Result<TurnOutcome> {
+                unreachable!("streaming only")
+            }
+            async fn stream_turn(
+                &self,
+                _system: &str,
+                history: &[ChatMessage],
+                _tools: &[ToolSpec],
+                _tx: &tokio::sync::mpsc::Sender<AgentDelta>,
+            ) -> Result<TurnOutcome> {
+                let first = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push(history.to_vec());
+                    seen.len() == 1
+                };
+                if first {
+                    Ok(TurnOutcome::Tools {
+                        calls: vec![ToolCallReq {
+                            id: "t1".to_string(),
+                            name: "no_such_tool".to_string(),
+                            arguments: json!({}),
+                        }],
+                        usage: Usage::default(),
+                        partial_text: "looking".to_string(),
+                        raw_content: Some(json!([
+                            { "type": "thinking", "thinking": "t", "signature": "S" },
+                            { "type": "text", "text": "looking" },
+                        ])),
+                    })
+                } else {
+                    Ok(TurnOutcome::Final {
+                        text: "done".to_string(),
+                        usage: Usage::default(),
+                    })
+                }
+            }
+        }
+
+        struct Failing;
+        #[async_trait::async_trait]
+        impl ToolExecutor for Failing {
+            fn specs(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "no_such_tool".to_string(),
+                    description: "always fails".to_string(),
+                    parameters: json!({"type": "object"}),
+                    kind: ToolKind::Read,
+                }]
+            }
+            async fn execute(&self, _c: &ToolContext, _n: &str, _a: Value) -> Result<Value> {
+                Err(Error::string("boom"))
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Recording { seen: seen.clone() };
+        run_turn(
+            &FakeStore::with_user("go"),
+            Arc::new(Failing),
+            &provider,
+            &VecSink::default(),
+            &params(true),
+            &AllowAll,
+        )
+        .await
+        .unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let second = &seen[1];
+        let assistant = second.iter().find(|m| m.role == "assistant").unwrap();
+        assert_eq!(
+            assistant.raw_content.as_ref().unwrap()[0]["signature"],
+            "S",
+            "thinking block is replayed as received"
+        );
+        let result = second.iter().find(|m| m.role == "tool").unwrap();
+        assert!(
+            result.is_error,
+            "a failed tool's result is marked as an error"
+        );
+    }
+
     // buildcollab: agent run metrics
     #[tokio::test]
     async fn run_records_runs_llm_tokens_and_tools() {
@@ -2353,6 +2481,7 @@ mod tests {
                     }],
                     usage: Usage::default(),
                     partial_text: String::new(),
+                    raw_content: None,
                 })
             } else {
                 let _ = tx.send(AgentDelta::TextDelta("all done".to_string())).await;

@@ -166,12 +166,70 @@ agui:
     kind: inline            # inline | worker
 ```
 
-- **provider** — any OpenAI-compatible endpoint. `default_model` overrides the
-  agent's declared model when set.
+- **provider** — any OpenAI-compatible endpoint, or Claude directly (see
+  [Using Claude directly](#using-claude-directly-the-anthropic-provider)).
+  `default_model` overrides the agent's declared model when set.
 - **hub** — where per-run events are buffered and cancellation is coordinated
   (see [Run hub](#run-hub-resumable-cancellable-streams)).
 - **execution** — inline or durable worker (see
   [Durable execution](#durable-execution-background-workers)).
+
+### Using Claude directly: the Anthropic provider
+
+`kind: anthropic` calls the Claude Messages API (`POST /v1/messages`) natively
+instead of going through an OpenAI-compatible endpoint. Nothing changes for
+existing configs: the other kinds are untouched.
+
+```yaml
+agui:
+  provider:
+    kind: anthropic
+    api_key: "{{ get_env(name='ANTHROPIC_API_KEY', default='') }}"
+    default_model: claude-sonnet-5-5   # claude-haiku-5-5 | claude-sonnet-5-5 | claude-opus-5-5
+    # Everything below is optional; the values shown are the defaults
+    # (a key left out sends nothing for it).
+    # base_url: https://api.anthropic.com
+    # max_tokens: 16000            # per request; thinking tokens count against it
+    # thinking: adaptive           # sends thinking: {type: adaptive}
+    # thinking_display: summarized # summarized | omitted; implies adaptive
+    # effort: high                 # low | medium | high | xhigh | max
+    # cache: true                  # prompt-cache breakpoints
+    # cache_ttl: 5m                # 5m | 1h
+    # api_version: "2026-10-21"    # anthropic-version header
+    # max_retries: 2               # 429 / 529 / 5xx honour retry-after
+```
+
+- The key comes from `agui.provider.api_key` like every other kind, so an app
+  that hands a run a copy of its context with another `api_key` (one key per
+  tenant) works unchanged.
+- Model ids have no date suffix. The provider never sends `temperature`,
+  `top_p` or `top_k` (the API rejects them) and never forces a tool
+  (`tool_choice` stays `auto`). A `temperature` in `Agent::extra_body` is
+  dropped with a warning, and fields meant for other providers (such as
+  OpenRouter's `plugins`) are sent as written and refused by the API.
+- **Thinking.** Newer models think by default; set `thinking: adaptive` to ask
+  for it explicitly and `effort` to trade depth for cost. Thinking text only
+  streams to the client (as reasoning events) with `thinking_display:
+  summarized`. Within a run, the model's thinking blocks are kept on the
+  assistant history message and sent back exactly as received, as the API
+  requires while a run loops over tool calls. They are not stored with the
+  conversation, so a run resumed after an approval continues without them.
+- **Prompt caching** is on by default: breakpoints go on the end of the system
+  prompt (which also caches the tools), on the last message, and on the last
+  message of the previous request, so each pass of a tool loop reads the earlier
+  ones from cache. Keep the system prompt and tool list stable across a run; a
+  guardrail that rewrites earlier history misses the cache. Prompts under the
+  model's minimum (512 tokens on the current models) are not cached, silently.
+- **Usage.** `Usage` gains `cache_write_tokens` (`cache_creation_input_tokens`)
+  next to `cached_tokens` (`cache_read_input_tokens`), and
+  `loco_agui_tokens_total` a `cache_write` kind. Anthropic's `input_tokens`
+  excludes both cache counts, so the whole prompt is `input_tokens +
+  cached_tokens + cache_write_tokens` (on the OpenAI-compatible kinds
+  `input_tokens` already includes `cached_tokens`).
+- **Refusals.** A response with `stop_reason: refusal` fails the run with an
+  error naming the category, and none of its tool calls run. A response cut off
+  by `max_tokens` in the middle of a tool call fails the same way; raise
+  `max_tokens`.
 
 ## HTTP API
 

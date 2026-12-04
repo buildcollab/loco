@@ -192,6 +192,7 @@ impl ConversationStore for DbStore {
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
             "cached_tokens": usage.cached_tokens,
+            "cache_write_tokens": usage.cache_write_tokens,
         });
         let mut item = self.find_message(&msg.id).await?.into_active_model();
         item.parts = Set(Some(parts));
