@@ -33,6 +33,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use tracing::{debug, warn};
 
+use crate::agui::content::{CitationIndex, ContentPart, IndexEntry};
 use crate::agui::provider::{
     content_value, drain_lines, outcome_usage, parse_args, send_with_retry, AgentDelta,
     ChatMessage, Provider, ToolCallReq, ToolSpec, TurnOutcome, Usage,
@@ -204,13 +205,26 @@ impl AnthropicProvider {
     }
 
     /// The request body for a streaming turn.
+    #[cfg(test)]
     fn build_body(&self, system: &str, history: &[ChatMessage], tools: &[ToolSpec]) -> Value {
+        self.build_request(system, history, tools).0
+    }
+
+    /// The request body for a streaming turn, and the index that maps the
+    /// citations of its response back to the documents it carries.
+    fn build_request(
+        &self,
+        system: &str,
+        history: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> (Value, CitationIndex) {
         let cache = self.cache_control();
+        let (messages, index) = messages_to_anthropic_indexed(history, cache.as_ref());
         let mut body = json!({
             "model": self.model,
             "max_tokens": self.config.max_tokens,
             "stream": true,
-            "messages": messages_to_anthropic(history, cache.as_ref()),
+            "messages": messages,
         });
         if let Some(system) = system_to_anthropic(system, cache.as_ref()) {
             body["system"] = system;
@@ -252,7 +266,7 @@ impl AnthropicProvider {
                 body[key.as_str()] = value.clone();
             }
         }
-        body
+        (body, index)
     }
 
     fn prepare(&self, body: &Value) -> reqwest013::RequestBuilder {
@@ -331,7 +345,19 @@ struct Msg {
 /// an error result, and a result with no matching `tool_use` is dropped, since
 /// the API rejects both. `cache` places the breakpoints on the last block of the
 /// last message and of the last message of the previous request.
+#[cfg(test)]
 pub(crate) fn messages_to_anthropic(history: &[ChatMessage], cache: Option<&Value>) -> Vec<Value> {
+    messages_to_anthropic_indexed(history, cache).0
+}
+
+/// [`messages_to_anthropic`] plus the [`CitationIndex`] of the request's
+/// documents and search results (in the order the API counts them), and with
+/// citations enabled on all of them when any has them (the API takes all or
+/// none).
+pub(crate) fn messages_to_anthropic_indexed(
+    history: &[ChatMessage],
+    cache: Option<&Value>,
+) -> (Vec<Value>, CitationIndex) {
     let mut msgs: Vec<Msg> = Vec::with_capacity(history.len());
     for m in history {
         let (role, blocks) = match m.role.as_str() {
@@ -359,7 +385,81 @@ pub(crate) fn messages_to_anthropic(history: &[ChatMessage], cache: Option<&Valu
             mark_cache(&mut out, Some(n - 3), cache);
         }
     }
-    out
+    let index = finish_documents(&mut out);
+    (out, index)
+}
+
+/// Tag key carrying a part's app `reference` through block assembly; removed
+/// by [`finish_documents`] before the request is sent.
+const REF_TAG: &str = "_ref";
+
+/// The Messages API block for a part, tagged with its reference.
+fn part_block(part: &ContentPart) -> Option<Value> {
+    let mut block = part.to_anthropic()?;
+    if let Some(r) = part.reference() {
+        block[REF_TAG] = json!(r);
+    }
+    Some(block)
+}
+
+/// Call `f` on every content block of every message, including the blocks
+/// inside a `tool_result`.
+fn for_each_block(messages: &mut [Value], f: &mut impl FnMut(&mut Value)) {
+    for m in messages {
+        let Some(blocks) = m["content"].as_array_mut() else {
+            continue;
+        };
+        for b in blocks {
+            f(b);
+            if b["type"] == "tool_result"
+                && let Some(inner) = b["content"].as_array_mut()
+            {
+                for ib in inner {
+                    f(ib);
+                }
+            }
+        }
+    }
+}
+
+fn is_citable(b: &Value) -> bool {
+    matches!(
+        b.get("type").and_then(Value::as_str),
+        Some("document" | "search_result")
+    )
+}
+
+/// Strip reference tags, build the citation index in request order, and make
+/// `citations` all-or-none across documents and search results.
+fn finish_documents(messages: &mut [Value]) -> CitationIndex {
+    let mut any_enabled = false;
+    for_each_block(messages, &mut |b| {
+        if is_citable(b) && b["citations"]["enabled"] == true {
+            any_enabled = true;
+        }
+    });
+    let mut index = CitationIndex::default();
+    for_each_block(messages, &mut |b| {
+        if !is_citable(b) {
+            return;
+        }
+        let entry = IndexEntry {
+            title: b.get("title").and_then(Value::as_str).map(str::to_string),
+            reference: b.get(REF_TAG).and_then(Value::as_str).map(str::to_string),
+        };
+        if let Some(obj) = b.as_object_mut() {
+            obj.remove(REF_TAG);
+        }
+        if any_enabled {
+            b["citations"] = json!({ "enabled": true });
+        }
+        if b["type"] == "document" {
+            index.documents.push(entry);
+        } else {
+            index.search_results.push(entry);
+        }
+    });
+    index
 }
 
 fn push_merged(msgs: &mut Vec<Msg>, role: &'static str, blocks: Vec<Value>) {
@@ -410,10 +510,27 @@ fn assistant_blocks(m: &ChatMessage) -> Vec<Value> {
 }
 
 fn tool_result_block(m: &ChatMessage) -> Value {
+    // Rich results (documents, images, search results) go as content blocks;
+    // `tool_result.content` accepts `text`, `image`, `document` and
+    // `search_result`. Plain results stay a string.
+    let content = if m.content_parts.is_empty() {
+        json!(m.content)
+    } else {
+        let mut blocks = Vec::new();
+        if !m.content.is_empty() {
+            blocks.push(json!({ "type": "text", "text": m.content }));
+        }
+        blocks.extend(m.content_parts.iter().filter_map(part_block));
+        if blocks.is_empty() {
+            json!("")
+        } else {
+            Value::Array(blocks)
+        }
+    };
     let mut block = json!({
         "type": "tool_result",
         "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-        "content": m.content,
+        "content": content,
     });
     if m.is_error {
         block["is_error"] = json!(true);
@@ -462,6 +579,12 @@ fn convert_part(part: &Value) -> Option<Value> {
                 "source": { "type": "base64", "media_type": media_type, "data": b64 },
             }))
         }
+        // This crate's own typed parts and raw Messages API blocks. A block it
+        // does not model (a `content`-source document) passes through as is.
+        "document" | "image" | "search_result" => match ContentPart::from_value(part) {
+            Some(p) => part_block(&p),
+            None => Some(part.clone()),
+        },
         _ => Some(part.clone()),
     }
 }
@@ -582,12 +705,24 @@ pub struct AnthropicStreamAssembler {
     stop_reason: Option<String>,
     stop_details: Option<Value>,
     stopped: bool,
+    /// Maps a citation's document index back to the request's document.
+    index: CitationIndex,
 }
 
 impl AnthropicStreamAssembler {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An assembler that resolves citations against `index` (the documents of
+    /// the request whose response it assembles).
+    #[must_use]
+    pub fn with_index(index: CitationIndex) -> Self {
+        Self {
+            index,
+            ..Self::default()
+        }
     }
 
     /// Ingest one parsed event, returning the deltas it produced.
@@ -662,6 +797,15 @@ impl AnthropicStreamAssembler {
         let Some(value) = event.get("content_block").cloned() else {
             return;
         };
+        // A text block that arrives whole (not built up by deltas) already
+        // carries its citations.
+        if let Some(list) = value.get("citations").and_then(Value::as_array) {
+            deltas.extend(
+                list.iter()
+                    .filter_map(|raw| self.index.citation(raw))
+                    .map(AgentDelta::Citation),
+            );
+        }
         let mut tool_index = None;
         if value["type"] == "tool_use" {
             let i = self.tool_calls;
@@ -733,7 +877,24 @@ impl AnthropicStreamAssembler {
                     });
                 }
             }
-            // Citations and delta types added later do not change what we replay.
+            // A citation is kept on the block (so a replayed assistant message is
+            // unchanged) and surfaced, resolved to the cited document's reference.
+            Some("citations_delta") => {
+                if let Some(raw) = delta.get("citation") {
+                    if let Value::Object(map) = &mut block.value {
+                        match map.get_mut("citations") {
+                            Some(Value::Array(list)) => list.push(raw.clone()),
+                            _ => {
+                                map.insert("citations".to_string(), json!([raw]));
+                            }
+                        }
+                    }
+                    if let Some(citation) = self.index.citation(raw) {
+                        deltas.push(AgentDelta::Citation(citation));
+                    }
+                }
+            }
+            // Delta types added later do not change what we replay.
             _ => {}
         }
     }
@@ -940,13 +1101,13 @@ impl Provider for AnthropicProvider {
     ) -> Result<TurnOutcome> {
         use futures_util::StreamExt;
 
-        let body = self.build_body(system, history, tools);
+        let (body, index) = self.build_request(system, history, tools);
         let resp = send_with_retry(&self.model, true, self.config.max_retries, || {
             self.prepare(&body)
         })
         .await?;
 
-        let mut assembler = AnthropicStreamAssembler::new();
+        let mut assembler = AnthropicStreamAssembler::with_index(index);
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
 
@@ -1003,6 +1164,7 @@ mod tests {
             tool_call_id: None,
             is_error: false,
             raw_content: None,
+            content_parts: Vec::new(),
         }
     }
 
@@ -1823,5 +1985,397 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}
         let msgs = messages_to_anthropic(&history, None);
         assert_eq!(msgs[1]["content"][0]["is_error"], true);
         assert!(msgs[1]["content"][1].get("is_error").is_none());
+    }
+
+    // ---- documents, search results and citations --------------------------
+
+    fn tool_msg(id: &str, text: &str, parts: Vec<ContentPart>) -> ChatMessage {
+        ChatMessage {
+            content_parts: parts,
+            ..ChatMessage::tool_result(id, text)
+        }
+    }
+
+    #[test]
+    fn tool_result_carries_a_file_document_block() {
+        let history = [
+            ChatMessage::text("user", "read the spec"),
+            assistant_calls("", vec![call("t1", "read_document", json!({}))]),
+            tool_msg(
+                "t1",
+                r#"{"pages":3}"#,
+                vec![ContentPart::file_document("file_01", "Spec")
+                    .with_reference("attachment:a1")
+                    .with_fallback_text("secret extracted text")],
+            ),
+        ];
+        let (msgs, index) = messages_to_anthropic_indexed(&history, None);
+        assert_eq!(
+            msgs[2]["content"][0],
+            json!({
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "content": [
+                    { "type": "text", "text": r#"{"pages":3}"# },
+                    {
+                        "type": "document",
+                        "source": { "type": "file", "file_id": "file_01" },
+                        "title": "Spec",
+                        "citations": { "enabled": true },
+                    },
+                ],
+            })
+        );
+        let sent = serde_json::to_string(&msgs).unwrap();
+        assert!(!sent.contains("attachment:a1") && !sent.contains("_ref"));
+        assert!(!sent.contains("secret extracted text"));
+        assert_eq!(index.documents.len(), 1);
+        assert_eq!(
+            index.documents[0].reference.as_deref(),
+            Some("attachment:a1")
+        );
+    }
+
+    #[test]
+    fn tool_result_search_results_and_plain_results() {
+        let history = [
+            ChatMessage::text("user", "find it"),
+            assistant_calls(
+                "",
+                vec![
+                    call("t1", "search", json!({})),
+                    call("t2", "other", json!({})),
+                ],
+            ),
+            tool_msg(
+                "t1",
+                "",
+                vec![ContentPart::search_result(
+                    "doc:1#p2",
+                    "Spec p2",
+                    vec!["alpha.".into(), "beta.".into()],
+                )
+                .with_reference("attachment:a1#2")],
+            ),
+            ChatMessage::tool_result("t2", r#"{"ok":true}"#),
+        ];
+        let (msgs, index) = messages_to_anthropic_indexed(&history, None);
+        let results = msgs[2]["content"].as_array().unwrap();
+        // An empty summary sends no text block; a plain result stays a string.
+        assert_eq!(results[0]["content"][0]["type"], "search_result");
+        assert_eq!(results[0]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(results[0]["content"][0]["content"][1]["text"], "beta.");
+        assert_eq!(results[1]["content"], r#"{"ok":true}"#);
+        assert_eq!(index.search_results[0].title.as_deref(), Some("Spec p2"));
+        assert_eq!(
+            index.search_results[0].reference.as_deref(),
+            Some("attachment:a1#2")
+        );
+        // No block in the request carries citation text in user input.
+        assert!(!serde_json::to_string(&msgs)
+            .unwrap()
+            .contains("\"citations\":["));
+    }
+
+    #[test]
+    fn citations_are_enabled_on_all_documents_or_none() {
+        let on = ContentPart::file_document("file_a", "A");
+        let off = ContentPart::file_document("file_b", "B").with_citations(false);
+        let none = [ChatMessage::text(
+            "user",
+            &crate::agui::provider::content_parts("plan", [serde_json::to_value(&off).unwrap()]),
+        )];
+        let (msgs, _) = messages_to_anthropic_indexed(&none, None);
+        assert!(msgs[0]["content"][1].get("citations").is_none());
+
+        let mixed = [
+            ChatMessage::text(
+                "user",
+                &crate::agui::provider::content_parts(
+                    "plan",
+                    [serde_json::to_value(&off).unwrap()],
+                ),
+            ),
+            assistant_calls("", vec![call("t1", "read", json!({}))]),
+            tool_msg("t1", "{}", vec![on]),
+        ];
+        let (msgs, index) = messages_to_anthropic_indexed(&mixed, None);
+        assert_eq!(
+            msgs[0]["content"][1]["citations"],
+            json!({ "enabled": true })
+        );
+        // Index order is request order: user document first, tool result second.
+        assert_eq!(index.documents[0].title.as_deref(), Some("B"));
+        assert_eq!(index.documents[1].title.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn user_message_documents_by_file_id_and_base64() {
+        let by_id = ContentPart::file_document("file_plan", "Plan")
+            .with_citations(false)
+            .with_reference("attachment:p");
+        let b64 = ContentPart::Document {
+            source: crate::agui::content::Source::Base64 {
+                media_type: "application/pdf".into(),
+                data: "QUJD".into(),
+            },
+            title: None,
+            context: None,
+            citations: false,
+            reference: None,
+            fallback_text: None,
+        };
+        let img = ContentPart::Image {
+            source: crate::agui::content::Source::File {
+                file_id: "file_img".into(),
+            },
+            reference: None,
+        };
+        let content = crate::agui::provider::content_parts(
+            "detect rooms",
+            [by_id, b64, img]
+                .iter()
+                .map(|p| serde_json::to_value(p).unwrap()),
+        );
+        let msgs = messages_to_anthropic(&[ChatMessage::text("user", &content)], None);
+        let blocks = &msgs[0]["content"];
+        assert_eq!(
+            blocks[1]["source"],
+            json!({ "type": "file", "file_id": "file_plan" })
+        );
+        assert_eq!(blocks[1]["title"], "Plan");
+        assert!(blocks[1].get("citations").is_none());
+        assert_eq!(blocks[2]["source"]["type"], "base64");
+        assert_eq!(
+            blocks[3],
+            json!({ "type": "image", "source": { "type": "file", "file_id": "file_img" } })
+        );
+    }
+
+    #[test]
+    fn replayed_assistant_citations_stay_and_documents_never_enter_assistant_messages() {
+        let mut a = assistant_calls("", vec![call("t1", "x", json!({}))]);
+        a.raw_content = Some(json!([
+            { "type": "text", "text": "see p2", "citations": [
+                { "type": "page_location", "cited_text": "c", "document_index": 0,
+                  "document_title": "Spec", "start_page_number": 2, "end_page_number": 3 } ] },
+            { "type": "tool_use", "id": "t1", "name": "x", "input": {} },
+        ]));
+        let history = [
+            ChatMessage::text("user", "q"),
+            a,
+            tool_msg("t1", "{}", vec![ContentPart::file_document("f", "Spec")]),
+        ];
+        let msgs = messages_to_anthropic(&history, None);
+        assert_eq!(
+            msgs[1]["content"][0]["citations"][0]["start_page_number"],
+            2
+        );
+        for m in &msgs {
+            if m["role"] == "assistant" {
+                assert!(!serde_json::to_string(&m["content"])
+                    .unwrap()
+                    .contains("\"document\""));
+            }
+        }
+        // User-side text blocks never carry citations.
+        for m in msgs.iter().filter(|m| m["role"] == "user") {
+            for b in m["content"].as_array().unwrap() {
+                assert!(b.get("citations").is_none() || b["type"] == "document");
+            }
+        }
+    }
+
+    const SSE_CITATIONS: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-haiku-5-5","stop_reason":null,"usage":{"input_tokens":900,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The wall is "}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":"","citations":[]}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"240 mm thick"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{"type":"page_location","cited_text":"Walls: 240 mm.","document_index":1,"document_title":"Plan","start_page_number":4,"end_page_number":5}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{"type":"search_result_location","cited_text":"Insulation","source":"doc:1#p7","title":"Spec p7","search_result_index":0,"start_block_index":0,"end_block_index":1}}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":20}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+    fn cite_index() -> CitationIndex {
+        CitationIndex {
+            documents: vec![
+                IndexEntry {
+                    title: Some("Spec".into()),
+                    reference: Some("attachment:spec".into()),
+                },
+                IndexEntry {
+                    title: Some("Plan".into()),
+                    reference: Some("attachment:plan".into()),
+                },
+            ],
+            search_results: vec![IndexEntry {
+                title: Some("Spec p7".into()),
+                reference: Some("attachment:spec#7".into()),
+            }],
+        }
+    }
+
+    #[test]
+    fn sse_citations_delta_streams_resolved_citations_and_text_is_unchanged() {
+        for size in [7, 64, 100_000] {
+            let mut asm = AnthropicStreamAssembler::with_index(cite_index());
+            let mut buf = Vec::new();
+            let mut deltas = Vec::new();
+            for chunk in SSE_CITATIONS.as_bytes().chunks(size) {
+                deltas.extend(process_chunk(&mut asm, &mut buf, chunk).unwrap());
+            }
+            let cites: Vec<&crate::agui::content::Citation> = deltas
+                .iter()
+                .filter_map(|d| match d {
+                    AgentDelta::Citation(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cites.len(), 2, "chunk size {size}");
+            assert_eq!(cites[0].kind, "page_location");
+            assert_eq!(cites[0].reference.as_deref(), Some("attachment:plan"));
+            assert_eq!((cites[0].start_page, cites[0].end_page), (Some(4), Some(5)));
+            assert_eq!(cites[0].cited_text, "Walls: 240 mm.");
+            assert_eq!(cites[1].kind, "search_result_location");
+            assert_eq!(cites[1].reference.as_deref(), Some("attachment:spec#7"));
+            assert_eq!(cites[1].source.as_deref(), Some("doc:1#p7"));
+
+            let text: String = deltas
+                .iter()
+                .filter_map(|d| match d {
+                    AgentDelta::TextDelta(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, "The wall is 240 mm thick");
+            let TurnOutcome::Final { text, .. } = asm.into_outcome().unwrap() else {
+                panic!("final");
+            };
+            assert_eq!(text, "The wall is 240 mm thick");
+        }
+    }
+
+    #[test]
+    fn sse_citations_are_kept_on_the_block_so_a_tool_turn_replays_unchanged() {
+        let sse = SSE_CITATIONS
+            .replace(r#""stop_reason":"end_turn""#, r#""stop_reason":"tool_use""#)
+            .replace(
+                "event: message_delta",
+                r#"event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_document","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_delta"#,
+            );
+        let (_, outcome) = run(&sse, 50);
+        let TurnOutcome::Tools { raw_content, .. } = outcome.unwrap() else {
+            panic!("tools");
+        };
+        let raw = raw_content.unwrap();
+        assert_eq!(raw[1]["citations"].as_array().unwrap().len(), 2);
+        assert_eq!(raw[1]["citations"][0]["start_page_number"], 4);
+        // Replaying it sends the citations back on the assistant block.
+        let mut a = ChatMessage::text("assistant", "");
+        a.tool_calls = vec![call("toolu_1", "read_document", json!({}))];
+        a.raw_content = Some(raw);
+        let msgs = messages_to_anthropic(
+            &[
+                ChatMessage::text("user", "q"),
+                a,
+                ChatMessage::tool_result("toolu_1", "{}"),
+            ],
+            None,
+        );
+        assert_eq!(
+            msgs[1]["content"][1]["citations"][0]["document_title"],
+            "Plan"
+        );
+    }
+
+    #[test]
+    fn a_text_block_that_arrives_whole_with_citations_is_surfaced() {
+        let sse = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"x","citations":[{"type":"char_location","cited_text":"x","document_index":0,"document_title":"Spec","start_char_index":0,"end_char_index":1}]}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+
+data: {"type":"message_stop"}
+
+"#;
+        let mut asm = AnthropicStreamAssembler::with_index(cite_index());
+        let mut buf = Vec::new();
+        let deltas = process_chunk(&mut asm, &mut buf, sse.as_bytes()).unwrap();
+        assert!(deltas.iter().any(|d| matches!(d, AgentDelta::Citation(c)
+            if c.kind == "char_location" && c.reference.as_deref() == Some("attachment:spec"))));
+    }
+
+    #[tokio::test]
+    async fn stream_turn_maps_document_index_through_the_request_it_sent() {
+        let (url, requests) = serve(vec![http(
+            "200 OK",
+            "content-type: text/event-stream\r\n",
+            SSE_CITATIONS,
+        )])
+        .await;
+        let p = AnthropicProvider::new("k", Some(url), "claude-haiku-5-5");
+        let history = [
+            ChatMessage::text("user", "q"),
+            assistant_calls("", vec![call("t1", "read_document", json!({}))]),
+            tool_msg(
+                "t1",
+                "{}",
+                vec![
+                    ContentPart::file_document("file_spec", "Spec")
+                        .with_reference("attachment:spec"),
+                    ContentPart::file_document("file_plan", "Plan")
+                        .with_reference("attachment:plan"),
+                ],
+            ),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        p.stream_turn("sys", &history, &[], &tx).await.unwrap();
+        drop(tx);
+        let mut refs = Vec::new();
+        while let Some(d) = rx.recv().await {
+            if let AgentDelta::Citation(c) = d {
+                refs.push(c.reference);
+            }
+        }
+        assert_eq!(refs[0].as_deref(), Some("attachment:plan"));
+        let reqs = requests.lock().unwrap();
+        let body: Value = serde_json::from_str(reqs[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let sent = body.to_string();
+        assert!(sent.contains("file_spec") && !sent.contains("attachment:"));
     }
 }

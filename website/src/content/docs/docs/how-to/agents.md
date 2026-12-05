@@ -231,6 +231,89 @@ agui:
   by `max_tokens` in the middle of a tool call fails the same way; raise
   `max_tokens`.
 
+### Documents, the Files API and citations
+
+With `kind: anthropic` an agent can hand Claude a PDF natively (the model reads
+the text and the page images) and get citations back, instead of pasting
+extracted text into the prompt.
+
+**Files API client.** `AnthropicFiles::from_config(&cfg.agui.provider)` builds a
+client from the provider config (same key, base URL, `anthropic-version` and
+retry budget; `None` for other kinds):
+
+```rust
+let agui = ctx.config.agui.as_ref().unwrap();
+let files = AnthropicFiles::from_config(&agui.provider).unwrap();
+let meta = files
+    .upload("plan.pdf", "application/pdf", bytes, UploadOptions::default())
+    .await?;                      // meta.id is the file_id
+files.metadata(&meta.id).await?;  // FilesError::NotFound if it is gone
+files.delete(&meta.id).await?;    // Ok(false) if it was already gone
+```
+
+`upload_stream` takes a closure that opens the byte source for each attempt, so
+a large object is streamed from storage (and re-opened on a retry) instead of
+held in memory. File names are sanitized to what the API accepts. Files belong
+to the API key's *workspace*, not to a user: keep the user-to-file mapping in
+your app, attach ids server-side, and never take a `file_id` from a client.
+Uploaded files cost storage until deleted; `UploadOptions::expires_in_seconds`
+sets an expiry at upload.
+
+**Content in tool results.** A tool returns its usual JSON, plus parts for the
+model, with `tool_output`:
+
+```rust
+use loco_rs::agui::content::{tool_output, ContentPart};
+
+Ok(tool_output(
+    json!({ "title": "Spec", "pages": 12 }),     // what the model and the UI read as text
+    [ContentPart::file_document(file_id, "Spec")  // citations on by default
+        .with_reference(format!("attachment:{pid}"))
+        .with_fallback_text(extracted_text)],     // for providers without native PDFs
+))
+```
+
+The Anthropic provider sends `tool_result.content` as `text` + `document` blocks
+(`text`, `image`, `document` and `search_result` are all valid there), so nothing
+has to move into a later user message. `ContentPart::search_result(source, title,
+blocks)` is the RAG form: the model cites the text blocks it used. With
+`openrouter` / `openai` the same result degrades to text (the document's
+`fallback_text`, else a one-line note), so one tool serves both providers.
+User messages take the same parts in the array `content_parts(text, parts)`
+builds (a `file_id` document, a base64 document, an image by `file_id`).
+
+Rules the provider enforces for you: citations are enabled on all documents and
+search results of a request or none (the API takes all-or-none); `document`
+blocks are never put in an assistant message; text with citations is never put
+in a user message or tool result (a 400 on `anthropic-version: 2026-10-21`);
+`reference` and `fallback_text` never reach the API.
+
+**Citations out.** The streamed `citations_delta` events (and a text block that
+arrives whole) become `AgentDelta::Citation`. The run-loop emits each as a
+`CUSTOM` event named `citations`:
+
+```json
+{"type": "CUSTOM", "name": "citations", "value": {"messageId": "...", "citations": [
+  {"type": "page_location", "citedText": "...", "title": "Spec",
+   "reference": "attachment:a1", "index": 0, "startPage": 4, "endPage": 5}]}}
+```
+
+and persists them in the `citations` array of the message's `text` part.
+`type` is `page_location` (`startPage`, `endPage` exclusive, 1-based),
+`char_location` (`startChar`, `endChar`), `content_block_location` or
+`search_result_location` (`startBlock`, `endBlock`, `source`). `reference` is the
+one you set on the part, found through the request's document order. Replaying a
+tool turn sends the assistant text blocks back with their citations unchanged,
+which the API allows.
+
+**A stale `file_id`.** A tool result is stored with its parts, so a later run
+replays the document by the id it had. If the app deletes or sweeps files, refresh
+the ids in a `Guardrail::on_input`: walk `history`, and for each tool message's
+`content_parts` with a `reference` put a current `file_id` on its `source`.
+Events sent to the client pass through `redact_for_client` (a part shows only its
+`type`, `title` and `reference`); use `content::redact_parts` where your own API
+returns raw message `parts`.
+
 ## HTTP API
 
 The generated controller mounts the framework router with your registry:

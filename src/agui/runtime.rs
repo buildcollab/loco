@@ -42,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::agui::agent::{AgentHooks, NoopHooks, RunCtx};
+use crate::agui::content::{part_text_cited, redact_for_client, Citation};
 use crate::agui::context::ToolContext;
 use crate::agui::guardrail::{BudgetLimiter, Guardrail, NoGuardrail, Unlimited};
 use crate::agui::protocol::{
@@ -53,6 +54,11 @@ use crate::agui::provider::{
 use crate::agui::subagent::{SubagentCtx, SubagentRegistry, SubagentStep};
 use crate::agui::transport::EventSink;
 use crate::{Error, Result};
+
+/// Name of the `CUSTOM` event that carries model citations to the client:
+/// `{"messageId": "...", "citations": [Citation]}` (see
+/// [`Citation`](crate::agui::content::Citation) for the fields).
+pub const CITATIONS_EVENT: &str = "citations";
 
 /// Key under which a bubbled-up subagent's suspended state is stashed in the
 /// parent pending delegation call's arguments (so `resume` can route back).
@@ -335,8 +341,8 @@ enum LoopResult {
 
 /// Result of streaming one provider turn.
 enum StreamResult {
-    /// The turn assembled normally.
-    Completed(TurnOutcome),
+    /// The turn assembled normally, with the citations the model attached.
+    Completed(TurnOutcome, Vec<Citation>),
     /// The turn was cancelled mid-stream; carries the text streamed so far.
     Cancelled(String),
 }
@@ -695,7 +701,7 @@ where
                     sink.emit(AgentEvent::ToolCallResult {
                         message_id: msg.id.clone(),
                         tool_call_id: display_call.id.clone(),
-                        content: res.clone(),
+                        content: redact_for_client(&res),
                     })
                     .await?;
                     parts.push(part_tool_use(
@@ -711,10 +717,11 @@ where
                         tool_call_id: None,
                         is_error: false,
                         raw_content: None,
+                        content_parts: Vec::new(),
                     });
-                    history.push(ChatMessage::tool_result_with_status(
+                    history.push(ChatMessage::tool_result_value(
                         &display_call.id,
-                        &res.to_string(),
+                        &res,
                         status,
                     ));
                     run_loop(
@@ -801,7 +808,7 @@ where
             sink.emit(AgentEvent::ToolCallResult {
                 message_id: msg.id.clone(),
                 tool_call_id: call.id.clone(),
-                content: result.clone(),
+                content: redact_for_client(&result),
             })
             .await?;
             parts.push(part_tool_result(&call.id, status, &result));
@@ -815,12 +822,9 @@ where
                 tool_call_id: None,
                 is_error: false,
                 raw_content: None,
+                content_parts: Vec::new(),
             });
-            history.push(ChatMessage::tool_result_with_status(
-                &call.id,
-                &result.to_string(),
-                status,
-            ));
+            history.push(ChatMessage::tool_result_value(&call.id, &result, status));
 
             run_loop(
                 store,
@@ -1016,7 +1020,7 @@ where
         params.guardrail.on_input(&mut system, history).await?;
 
         params.hooks.before_message(ctx).await?;
-        let outcome = match stream_one_turn(
+        let (outcome, citations) = match stream_one_turn(
             provider,
             sink,
             &system,
@@ -1034,7 +1038,7 @@ where
                 }
                 return Ok(LoopResult::Cancelled);
             }
-            StreamResult::Completed(outcome) => outcome,
+            StreamResult::Completed(outcome, citations) => (outcome, citations),
         };
         params.hooks.after_message(ctx, &outcome).await?;
 
@@ -1045,7 +1049,7 @@ where
                 // persisted (streamed deltas already went out live).
                 params.guardrail.on_output(&mut text).await?;
                 if !text.is_empty() {
-                    parts.push(part_text(&text));
+                    parts.push(part_text_cited(&text, &citations));
                 }
                 return Ok(LoopResult::Completed);
             }
@@ -1057,7 +1061,7 @@ where
             } => {
                 total_usage.add(&usage);
                 if !partial_text.is_empty() {
-                    parts.push(part_text(&partial_text));
+                    parts.push(part_text_cited(&partial_text, &citations));
                 }
                 // Represent the assistant's tool-call turn in history for the
                 // next provider round.
@@ -1069,6 +1073,7 @@ where
                     is_error: false,
                     // The provider's own blocks (e.g. thinking) go back unchanged.
                     raw_content,
+                    content_parts: Vec::new(),
                 });
 
                 for call in &calls {
@@ -1248,16 +1253,12 @@ where
                     sink.emit(AgentEvent::ToolCallResult {
                         message_id: msg.id.clone(),
                         tool_call_id: call.id.clone(),
-                        content: result.clone(),
+                        content: redact_for_client(&result),
                     })
                     .await?;
                     parts.push(part_tool_use(&call.id, &call.name, &call.arguments));
                     parts.push(part_tool_result(&call.id, status, &result));
-                    history.push(ChatMessage::tool_result_with_status(
-                        &call.id,
-                        &result.to_string(),
-                        status,
-                    ));
+                    history.push(ChatMessage::tool_result_value(&call.id, &result, status));
                 }
                 // Loop again to let the model react to the tool results.
             }
@@ -1452,16 +1453,12 @@ where
     sink.emit(AgentEvent::ToolCallResult {
         message_id: msg_id.to_string(),
         tool_call_id: call.id.clone(),
-        content: result.clone(),
+        content: redact_for_client(result),
     })
     .await?;
     parts.push(part_tool_use(&call.id, &call.name, &call.arguments));
     parts.push(part_tool_result(&call.id, status, result));
-    history.push(ChatMessage::tool_result_with_status(
-        &call.id,
-        &result.to_string(),
-        status,
-    ));
+    history.push(ChatMessage::tool_result_value(&call.id, result, status));
     Ok(())
 }
 
@@ -1545,6 +1542,8 @@ where
     // persist the partial assistant message (the assembled `TurnOutcome` is lost
     // when the provider future is dropped on cancel).
     let streamed = Arc::new(std::sync::Mutex::new(String::new()));
+    // The citations the model attached, in order (Anthropic only).
+    let cited = Arc::new(std::sync::Mutex::new(Vec::<Citation>::new()));
 
     let provider_fut = async move {
         let r = provider.stream_turn(system, history, specs, &dtx).await;
@@ -1554,6 +1553,7 @@ where
     };
 
     let streamed_fwd = Arc::clone(&streamed);
+    let cited_fwd = Arc::clone(&cited);
     let forward_fut = async move {
         while let Some(delta) = drx.recv().await {
             match delta {
@@ -1579,6 +1579,19 @@ where
                     })
                     .await?;
                 }
+                // A citation reaches the client as a `citations` CUSTOM event
+                // (one citation per event) and is kept for the persisted part.
+                AgentDelta::Citation(citation) => {
+                    sink.emit(AgentEvent::Custom {
+                        name: CITATIONS_EVENT.to_string(),
+                        value: json!({
+                            "messageId": msg_id,
+                            "citations": [citation],
+                        }),
+                    })
+                    .await?;
+                    cited_fwd.lock().expect("citations mutex").push(citation);
+                }
                 _ => {}
             }
         }
@@ -1600,7 +1613,10 @@ where
     // completion when both are ready.
     let result: Result<StreamResult> = tokio::select! {
         biased;
-        res = combined => res.map(StreamResult::Completed),
+        res = combined => res.map(|outcome| {
+            let citations = std::mem::take(&mut *cited.lock().expect("citations mutex"));
+            StreamResult::Completed(outcome, citations)
+        }),
         () = cancel.cancelled() => {
             let text = streamed.lock().expect("streamed text mutex").clone();
             Ok(StreamResult::Cancelled(text))
@@ -1609,6 +1625,7 @@ where
     match &result {
         Ok(StreamResult::Completed(
             TurnOutcome::Final { usage, .. } | TurnOutcome::Tools { usage, .. },
+            _,
         )) => crate::metrics::agui::record_llm(&model, started.elapsed(), "ok", Some(usage)),
         Ok(StreamResult::Cancelled(_)) => {
             crate::metrics::agui::record_llm(&model, started.elapsed(), "cancelled", None);
@@ -1674,6 +1691,7 @@ mod tests {
         tools: Vec<ToolRecord>,
         status: String,
         finalized: Vec<(String, String)>, // (message_id, status)
+        parts: Value,                     // the last finalized `parts`
     }
 
     #[derive(Clone, Default)]
@@ -1756,15 +1774,13 @@ mod tests {
         async fn finalize_assistant_message(
             &self,
             msg: &MessageRef,
-            _parts: Value,
+            parts: Value,
             _usage: &Usage,
             status: &str,
         ) -> Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .finalized
-                .push((msg.id.clone(), status.to_string()));
+            let mut s = self.0.lock().unwrap();
+            s.finalized.push((msg.id.clone(), status.to_string()));
+            s.parts = parts;
             Ok(())
         }
         async fn find_pending_tool_call(
@@ -2116,6 +2132,177 @@ mod tests {
         assert!(
             result.is_error,
             "a failed tool's result is marked as an error"
+        );
+    }
+
+    /// A tool returns a document; the model sees it as content parts, the
+    /// browser sees a redacted result, and the citations the model attaches are
+    /// streamed as a `citations` event and persisted on the text part.
+    #[tokio::test]
+    async fn documents_citations_and_redaction_through_the_run_loop() {
+        use crate::agui::content::{tool_output, Citation, CitationIndex, ContentPart, IndexEntry};
+
+        struct Cites {
+            seen: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for Cites {
+            fn model_id(&self) -> String {
+                "cites".to_string()
+            }
+            async fn run_turn(
+                &self,
+                _: &str,
+                _: &[ChatMessage],
+                _: &[ToolSpec],
+            ) -> Result<TurnOutcome> {
+                unreachable!()
+            }
+            async fn stream_turn(
+                &self,
+                _system: &str,
+                history: &[ChatMessage],
+                _tools: &[ToolSpec],
+                tx: &tokio::sync::mpsc::Sender<AgentDelta>,
+            ) -> Result<TurnOutcome> {
+                let first = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push(history.to_vec());
+                    seen.len() == 1
+                };
+                if first {
+                    return Ok(TurnOutcome::Tools {
+                        calls: vec![ToolCallReq {
+                            id: "t1".to_string(),
+                            name: "read_document".to_string(),
+                            arguments: json!({}),
+                        }],
+                        usage: Usage::default(),
+                        partial_text: String::new(),
+                        raw_content: None,
+                    });
+                }
+                let index = CitationIndex {
+                    documents: vec![IndexEntry {
+                        title: Some("Spec".into()),
+                        reference: Some("attachment:a1".into()),
+                    }],
+                    ..CitationIndex::default()
+                };
+                let c: Citation = index
+                    .citation(&json!({
+                        "type": "page_location", "cited_text": "x", "document_index": 0,
+                        "document_title": "Spec", "start_page_number": 3, "end_page_number": 4,
+                    }))
+                    .unwrap();
+                let _ = tx.send(AgentDelta::TextDelta("see p3".into())).await;
+                let _ = tx.send(AgentDelta::Citation(c)).await;
+                Ok(TurnOutcome::Final {
+                    text: "see p3".to_string(),
+                    usage: Usage::default(),
+                })
+            }
+        }
+
+        struct Docs;
+        #[async_trait::async_trait]
+        impl ToolExecutor for Docs {
+            fn specs(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "read_document".to_string(),
+                    description: "reads".to_string(),
+                    parameters: json!({"type": "object"}),
+                    kind: ToolKind::Read,
+                }]
+            }
+            async fn execute(&self, _c: &ToolContext, _n: &str, _a: Value) -> Result<Value> {
+                Ok(tool_output(
+                    json!({ "title": "Spec", "pages": 5 }),
+                    [ContentPart::file_document("file_secret", "Spec")
+                        .with_reference("attachment:a1")
+                        .with_fallback_text("page text")],
+                ))
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let store = FakeStore::with_user("what does the spec say?");
+        let sink = VecSink::default();
+        run_turn(
+            &store,
+            Arc::new(Docs),
+            &Cites { seen: seen.clone() },
+            &sink,
+            &params(true),
+            &AllowAll,
+        )
+        .await
+        .unwrap();
+
+        // The provider's second request carries the document as a content part.
+        let second = &seen.lock().unwrap()[1];
+        let tool = second.iter().find(|m| m.role == "tool").unwrap();
+        assert_eq!(tool.content_parts.len(), 1);
+        assert_eq!(tool.content, r#"{"pages":5,"title":"Spec"}"#);
+        assert!(!tool.content.contains("file_secret"));
+
+        // The browser never sees the file id or the extracted text.
+        let events = sink.events();
+        let result = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolCallResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!result.to_string().contains("file_secret"));
+        assert!(!result.to_string().contains("page text"));
+        assert_eq!(result["_content"][0]["reference"], "attachment:a1");
+
+        // Citations stream as a CUSTOM event and persist on the text part.
+        let cite = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::Custom { name, value } if name == CITATIONS_EVENT => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .expect("citations event");
+        assert_eq!(cite["citations"][0]["reference"], "attachment:a1");
+        assert_eq!(cite["citations"][0]["startPage"], 3);
+        let parts = store.0.lock().unwrap().parts.clone();
+        let text_part = parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == "text")
+            .unwrap();
+        assert_eq!(text_part["citations"][0]["startPage"], 3);
+        // The persisted tool result keeps the content so the next run can replay it.
+        let persisted = parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == "tool_result")
+            .unwrap();
+        let replay = crate::agui::provider::history_from_parts([(
+            "assistant".to_string(),
+            Some(parts.clone()),
+            None,
+        )]);
+        assert_eq!(
+            persisted["content"]["_content"][0]["source"]["file_id"],
+            "file_secret"
+        );
+        assert_eq!(
+            replay
+                .iter()
+                .find(|m| m.role == "tool")
+                .unwrap()
+                .content_parts
+                .len(),
+            1
         );
     }
 

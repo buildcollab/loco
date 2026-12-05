@@ -86,9 +86,11 @@
 pub mod agent;
 pub mod anthropic;
 pub mod artifact;
+pub mod content;
 pub mod context;
 pub mod eval;
 pub mod event;
+pub mod files;
 pub mod guardrail;
 pub mod hub;
 pub mod interact;
@@ -172,6 +174,11 @@ pub use worker::{
 // Re-exported so generated app code can build cancellation tokens / run hubs
 // without adding `tokio-util` as a direct dependency.
 pub use anthropic::{AnthropicConfig, AnthropicProvider, AnthropicStreamAssembler};
+pub use content::{
+    redact_for_client, redact_parts, split_tool_result, tool_output, Citation, CitationIndex,
+    ContentPart, Source,
+};
+pub use files::{AnthropicFiles, FileMetadata, FilesError};
 pub use protocol::{
     part_citation, part_image, part_text, part_thinking, part_tool_result, part_tool_use,
     AguiEvent, Interrupt, ResumeItem, ResumePayload, RunAgentInput, RunOutcome,

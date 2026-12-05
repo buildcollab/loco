@@ -17,6 +17,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tracing::{debug, warn};
 
+use crate::agui::content::{
+    openai_content, split_tool_result, summary_text, Citation, ContentPart,
+};
 use crate::config::ProviderConfig;
 use crate::{Error, Result};
 
@@ -40,6 +43,9 @@ pub enum AgentDelta {
     ToolCallArgsDelta { index: usize, delta: String },
     /// The tool call at `index` is complete.
     ToolCallEnd { index: usize },
+    /// A citation the model attached to its answer (Anthropic only), with the
+    /// `reference` of the cited document when the request carried one.
+    Citation(Citation),
     /// Token usage for the turn.
     Usage(Usage),
     /// The turn is finished (with the provider's finish reason).
@@ -118,6 +124,13 @@ pub struct ChatMessage {
     /// that do not use it ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_content: Option<Value>,
+    /// For a `tool` message: the rich content (documents, images, search
+    /// results) the tool returned next to its text `content`
+    /// ([`tool_output`](crate::agui::content::tool_output)). The Anthropic
+    /// provider sends them as `tool_result` content blocks; others append their
+    /// [`fallback_text`](ContentPart::fallback_text) to `content`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content_parts: Vec<ContentPart>,
 }
 
 impl ChatMessage {
@@ -131,6 +144,7 @@ impl ChatMessage {
             tool_call_id: None,
             is_error: false,
             raw_content: None,
+            content_parts: Vec::new(),
         }
     }
 
@@ -144,6 +158,23 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.to_string()),
             is_error: false,
             raw_content: None,
+            content_parts: Vec::new(),
+        }
+    }
+
+    /// A `tool` result message for a tool's JSON `result` (which may carry rich
+    /// content, see [`split_tool_result`]) that ended with `status`.
+    #[must_use]
+    pub fn tool_result_value(tool_call_id: &str, result: &Value, status: &str) -> Self {
+        let (summary, parts) = split_tool_result(result);
+        let content = if parts.is_empty() {
+            result.to_string()
+        } else {
+            summary_text(&summary)
+        };
+        Self {
+            content_parts: parts,
+            ..Self::tool_result_with_status(tool_call_id, &content, status)
         }
     }
 
@@ -219,16 +250,17 @@ pub fn history_from_parts(
                         .get("toolCallId")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let content = part.get("content").map_or_else(String::new, |c| {
-                        c.as_str()
-                            .map_or_else(|| c.to_string(), ToString::to_string)
-                    });
-                    let mut result = ChatMessage::tool_result(id, &content);
-                    result.is_error = part
+                    let status = part
                         .get("status")
                         .and_then(Value::as_str)
-                        .is_some_and(status_is_error);
-                    tool_results.push(result);
+                        .unwrap_or("success");
+                    tool_results.push(match part.get("content") {
+                        Some(Value::String(s)) => {
+                            ChatMessage::tool_result_with_status(id, s, status)
+                        }
+                        Some(c) => ChatMessage::tool_result_value(id, c, status),
+                        None => ChatMessage::tool_result_with_status(id, "", status),
+                    });
                 }
                 _ => {}
             }
@@ -242,6 +274,7 @@ pub fn history_from_parts(
             tool_call_id: None,
             is_error: false,
             raw_content: None,
+            content_parts: Vec::new(),
         });
         out.append(&mut tool_results);
     }
@@ -380,10 +413,19 @@ fn messages_to_json(system: &str, history: &[ChatMessage], cache_system: bool) -
     }
     for m in history {
         if m.role == "tool" {
+            // A tool message is text-only here: documents and search results the
+            // tool returned degrade to their fallback text.
+            let mut content = m.content.clone();
+            for part in &m.content_parts {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(&part.fallback_text());
+            }
             out.push(json!({
                 "role": "tool",
                 "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
-                "content": m.content,
+                "content": content,
             }));
         } else if !m.tool_calls.is_empty() {
             let calls: Vec<Value> = m
@@ -409,7 +451,10 @@ fn messages_to_json(system: &str, history: &[ChatMessage], cache_system: bool) -
             // Multimodal pass-through: if the content is a JSON array (built by
             // [`multimodal_content`]), forward it as structured content (text +
             // image_url parts) for vision models; otherwise send plain text.
-            out.push(json!({ "role": m.role, "content": content_value(&m.content) }));
+            out.push(json!({
+                "role": m.role,
+                "content": openai_content(content_value(&m.content)),
+            }));
         }
     }
     out
@@ -1984,6 +2029,33 @@ mod tests {
         assert_eq!(body["plugins"][0]["pdf"]["engine"], "native");
         assert_eq!(body["model"], "m");
         assert!(body.get("stream").is_none());
+    }
+
+    #[test]
+    fn openai_tool_messages_degrade_documents_to_text_and_user_parts_convert() {
+        let doc = ContentPart::file_document("file_secret", "Spec").with_fallback_text("page one");
+        let bare = ContentPart::file_document("file_secret2", "Plan");
+        let history = [
+            ChatMessage::text(
+                "user",
+                &content_parts("hi", [serde_json::to_value(&doc).unwrap()]),
+            ),
+            ChatMessage {
+                content_parts: vec![doc, bare],
+                ..ChatMessage::tool_result("t1", r#"{"pages":2}"#)
+            },
+        ];
+        let out = messages_to_json("", &history, false);
+        let sent = serde_json::to_string(&out).unwrap();
+        assert!(
+            !sent.contains("file_secret"),
+            "no file ids to OpenAI: {sent}"
+        );
+        assert_eq!(out[0]["content"][1]["type"], "text");
+        let tool = out[1]["content"].as_str().unwrap();
+        assert!(tool.starts_with(r#"{"pages":2}"#));
+        assert!(tool.contains("page one"));
+        assert!(tool.contains("Plan"));
     }
 
     #[test]
