@@ -48,6 +48,14 @@ mod telemetry;
 mod template;
 mod webhooks;
 
+/// Render a config file's text the way loco does before parsing it as YAML
+/// (`<%= get_env(...) %>` tags, legacy `{{ }}` too). For apps that read keys
+/// the typed [`Config`] drops.
+///
+/// # Errors
+/// An unterminated tag or a template that fails to render.
+pub use template::render as render_template;
+
 #[cfg(feature = "agui")]
 pub use agui::*;
 pub use auth::*;
