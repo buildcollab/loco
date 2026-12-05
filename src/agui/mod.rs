@@ -178,7 +178,7 @@ pub use content::{
     redact_for_client, redact_parts, split_tool_result, tool_output, Citation, CitationIndex,
     ContentPart, Source,
 };
-pub use files::{AnthropicFiles, FileMetadata, FilesError};
+pub use files::{AnthropicFiles, FileMetadata, FilePage, FilesError, UploadOptions};
 pub use protocol::{
     part_citation, part_image, part_text, part_thinking, part_tool_result, part_tool_use,
     AguiEvent, Interrupt, ResumeItem, ResumePayload, RunAgentInput, RunOutcome,

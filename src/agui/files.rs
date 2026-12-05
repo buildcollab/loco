@@ -61,6 +61,17 @@ pub struct FileMetadata {
     pub expires_at: Option<String>,
 }
 
+/// One page of `GET /v1/files` (newest first).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePage {
+    /// The files of this page.
+    #[serde(default)]
+    pub data: Vec<FileMetadata>,
+    /// The cursor of the next page, `None` on the last one.
+    #[serde(default)]
+    pub next_page: Option<String>,
+}
+
 /// Options of an upload.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UploadOptions {
@@ -330,6 +341,47 @@ impl AnthropicFiles {
             .await
             .map_err(|e| not_found(e, file_id))?;
         Self::json(resp).await
+    }
+
+    /// One page of the workspace's files, newest first. `limit` is clamped to
+    /// the API's 1 to 1000; `page` is the previous page's `next_page`.
+    ///
+    /// # Errors
+    /// [`FilesError`] when the API refuses or cannot be reached.
+    pub async fn list_page(&self, limit: u32, page: Option<&str>) -> Result<FilePage, FilesError> {
+        let limit = limit.clamp(1, 1000).to_string();
+        let resp = self
+            .send("list", || {
+                let mut req = self
+                    .request(reqwest013::Method::GET, "")
+                    .query(&[("limit", limit.as_str())]);
+                if let Some(p) = page {
+                    req = req.query(&[("page", p)]);
+                }
+                async move { Ok(req) }
+            })
+            .await?;
+        Self::json(resp).await
+    }
+
+    /// Every file of the workspace, following the pagination (at most
+    /// `max_files`, so a runaway workspace cannot loop forever).
+    ///
+    /// # Errors
+    /// As [`list_page`](Self::list_page).
+    pub async fn list_all(&self, max_files: usize) -> Result<Vec<FileMetadata>, FilesError> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self.list_page(1000, cursor.as_deref()).await?;
+            out.extend(page.data);
+            match page.next_page {
+                Some(next) if out.len() < max_files => cursor = Some(next),
+                _ => break,
+            }
+        }
+        out.truncate(max_files);
+        Ok(out)
     }
 
     /// Delete a file. A file that is already gone is an `Ok(false)`; `Ok(true)`
@@ -606,6 +658,36 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, FilesError::Source(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn list_all_follows_next_page() {
+        let (url, log) = serve(vec![
+            http(
+                "200 OK",
+                "",
+                &format!(r#"{{"data":[{META}],"next_page":"page_2"}}"#),
+            ),
+            http(
+                "200 OK",
+                "",
+                r#"{"data":[{"id":"file_02"}],"next_page":null}"#,
+            ),
+        ])
+        .await;
+        let files = AnthropicFiles::new("k", Some(url));
+        let all = files.list_all(100).await.unwrap();
+        assert_eq!(
+            all.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["file_01", "file_02"]
+        );
+        let log = log.lock().unwrap();
+        assert!(
+            log[0].0.starts_with("GET /v1/files?limit=1000 "),
+            "{}",
+            log[0].0
+        );
+        assert!(log[1].0.contains("limit=1000&page=page_2"), "{}", log[1].0);
     }
 
     #[tokio::test]
