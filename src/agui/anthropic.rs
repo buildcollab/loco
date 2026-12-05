@@ -78,6 +78,9 @@ pub struct AnthropicConfig {
     pub cache_ttl: Option<AnthropicCacheTtl>,
     /// The `anthropic-version` header.
     pub api_version: String,
+    /// The `anthropic-workspace-id` header (`wrkspc_...`), required on every
+    /// request with an organization-scoped API key.
+    pub workspace_id: Option<String>,
     /// Max retry attempts for 429 / 5xx / 529 / transport failures.
     pub max_retries: usize,
     /// Idle timeout between streamed chunks (the API sends `ping`s while idle).
@@ -96,6 +99,7 @@ impl Default for AnthropicConfig {
             cache: true,
             cache_ttl: None,
             api_version: ANTHROPIC_API_VERSION.to_string(),
+            workspace_id: None,
             max_retries: 2,
             idle_timeout: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(10),
@@ -120,6 +124,7 @@ impl AnthropicConfig {
                 .clone()
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or(d.api_version),
+            workspace_id: s.workspace_id.clone().filter(|w| !w.trim().is_empty()),
             max_retries: s.max_retries.unwrap_or(d.max_retries),
             ..d
         }
@@ -270,12 +275,17 @@ impl AnthropicProvider {
     }
 
     fn prepare(&self, body: &Value) -> reqwest013::RequestBuilder {
-        self.client
+        let req = self
+            .client
             .post(self.endpoint())
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", &self.config.api_version)
-            .header(reqwest013::header::CONTENT_TYPE, "application/json")
-            .body(body.to_string())
+            .header(reqwest013::header::CONTENT_TYPE, "application/json");
+        let req = match &self.config.workspace_id {
+            Some(w) => req.header("anthropic-workspace-id", w),
+            None => req,
+        };
+        req.body(body.to_string())
     }
 }
 
@@ -1897,9 +1907,49 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}
         assert!(first.contains("anthropic-version: 2026-10-21"));
         assert!(first.contains("content-type: application/json"));
         assert!(!first.contains("authorization:"));
+        assert!(
+            !first.contains("anthropic-workspace-id"),
+            "no workspace unless set"
+        );
         let body: Value = serde_json::from_str(reqs[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["stream"], true);
         assert_eq!(body["tools"][0]["name"], "weather");
+    }
+
+    #[tokio::test]
+    async fn the_workspace_header_is_sent_on_every_messages_request() {
+        let (url, requests) = serve(vec![
+            http(
+                "529 Overloaded",
+                "retry-after: 0\r\ncontent-type: application/json\r\n",
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            ),
+            http("200 OK", "content-type: text/event-stream\r\n", SSE_TOOLS),
+        ])
+        .await;
+        let cfg: ProviderConfig = serde_yaml::from_str(&format!(
+            "kind: anthropic\napi_key: k\nbase_url: {url}\nworkspace_id: wrkspc_01ABC\n"
+        ))
+        .unwrap();
+        let p = AnthropicProvider::from_config(&cfg, "claude-haiku-5-5");
+        let (tx, _rx) = tokio::sync::mpsc::channel(256);
+        p.stream_turn(
+            "sys",
+            &[ChatMessage::text("user", "hi")],
+            &[spec("weather")],
+            &tx,
+        )
+        .await
+        .unwrap();
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "the retry carries it too");
+        for r in reqs.iter() {
+            assert!(
+                r.to_ascii_lowercase()
+                    .contains("anthropic-workspace-id: wrkspc_01abc"),
+                "{r}"
+            );
+        }
     }
 
     #[tokio::test]

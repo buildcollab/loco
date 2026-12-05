@@ -150,6 +150,8 @@ pub struct AnthropicFiles {
     base_url: String,
     api_version: String,
     max_retries: usize,
+    /// The `anthropic-workspace-id` header of every request.
+    workspace_id: Option<String>,
     client: reqwest013::Client,
 }
 
@@ -175,6 +177,7 @@ impl AnthropicFiles {
                 .unwrap_or_else(|| ANTHROPIC_BASE_URL.to_string()),
             api_version: ANTHROPIC_API_VERSION.to_string(),
             max_retries: 2,
+            workspace_id: None,
             client: reqwest013::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .build()
@@ -197,7 +200,24 @@ impl AnthropicFiles {
         if let Some(n) = a.max_retries {
             files.max_retries = n;
         }
+        files.workspace_id = a.workspace_id.clone().filter(|w| !w.trim().is_empty());
         Some(files)
+    }
+
+    /// The same client for another workspace: every request carries
+    /// `anthropic-workspace-id: <workspace_id>` (`None` sends none). A file
+    /// belongs to one workspace, so upload, get, list and delete must all be
+    /// made for the workspace the file lives in.
+    #[must_use]
+    pub fn in_workspace(&self, workspace_id: Option<String>) -> Self {
+        Self {
+            api_key: self.api_key.clone(),
+            base_url: self.base_url.clone(),
+            api_version: self.api_version.clone(),
+            max_retries: self.max_retries,
+            workspace_id: workspace_id.filter(|w| !w.trim().is_empty()),
+            client: self.client.clone(),
+        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -205,10 +225,15 @@ impl AnthropicFiles {
     }
 
     fn request(&self, method: reqwest013::Method, path: &str) -> reqwest013::RequestBuilder {
-        self.client
+        let req = self
+            .client
             .request(method, self.url(path))
             .header("x-api-key", &self.api_key)
-            .header("anthropic-version", &self.api_version)
+            .header("anthropic-version", &self.api_version);
+        match &self.workspace_id {
+            Some(w) => req.header("anthropic-workspace-id", w),
+            None => req,
+        }
     }
 
     /// Send the request `build` makes (a fresh one per attempt), retrying
@@ -688,6 +713,61 @@ mod tests {
             log[0].0
         );
         assert!(log[1].0.contains("limit=1000&page=page_2"), "{}", log[1].0);
+    }
+
+    #[tokio::test]
+    async fn the_workspace_header_is_sent_on_every_files_request() {
+        let (url, log) = serve(vec![
+            http("200 OK", "", META),
+            http("200 OK", "", META),
+            http("200 OK", "", r#"{"data":[],"next_page":null}"#),
+            http("200 OK", "", r#"{"id":"file_01","type":"file_deleted"}"#),
+            http("200 OK", "", META),
+        ])
+        .await;
+        let files = AnthropicFiles::new("k", Some(url)).in_workspace(Some("wrkspc_01ABC".into()));
+        files
+            .upload(
+                "plan.pdf",
+                "application/pdf",
+                b"%PDF".to_vec(),
+                UploadOptions::default(),
+            )
+            .await
+            .unwrap();
+        files.metadata("file_01").await.unwrap();
+        files.list_page(10, None).await.unwrap();
+        files.delete("file_01").await.unwrap();
+        // The config's static workspace is picked up too.
+        let cfg: ProviderConfig = serde_yaml::from_str(&format!(
+            "kind: anthropic\napi_key: k\nbase_url: {}\nworkspace_id: wrkspc_01ABC\n",
+            files.base_url
+        ))
+        .unwrap();
+        AnthropicFiles::from_config(&cfg)
+            .unwrap()
+            .metadata("file_01")
+            .await
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 5);
+        for (head, _) in log.iter() {
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("anthropic-workspace-id: wrkspc_01abc"),
+                "{head}"
+            );
+        }
+        // Without a workspace there is no header.
+        let (url, log) = serve(vec![http("200 OK", "", META)]).await;
+        AnthropicFiles::new("k", Some(url))
+            .metadata("file_01")
+            .await
+            .unwrap();
+        assert!(!log.lock().unwrap()[0]
+            .0
+            .to_ascii_lowercase()
+            .contains("workspace"));
     }
 
     #[tokio::test]

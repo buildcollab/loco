@@ -259,6 +259,15 @@ your app, attach ids server-side, and never take a `file_id` from a client.
 Uploaded files cost storage until deleted; `UploadOptions::expires_in_seconds`
 sets an expiry at upload.
 
+**One workspace per tenant.** A file lives in one workspace, and an API key
+scoped to the Anthropic *organization* must name the workspace on every request
+with an `anthropic-workspace-id` header (without it the API answers `400`).
+`workspace_id` in the provider config sets it for the Messages API and the Files
+API; `AnthropicFiles::in_workspace(Some(id))` returns the same client for another
+workspace, so upload, get, list and delete all go to the workspace a file
+belongs to. A multi-tenant app keeps one workspace per tenant, resolves it per
+run, and puts it on a copy of the config the way it swaps `api_key` per tenant.
+
 **Content in tool results.** A tool returns its usual JSON, plus parts for the
 model, with `tool_output`:
 

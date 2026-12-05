@@ -152,6 +152,14 @@ pub struct AnthropicSettings {
     /// Retry attempts for 429 / 5xx / 529 and transport errors. Default 2.
     #[serde(default)]
     pub max_retries: Option<usize>,
+    /// The workspace (`wrkspc_...`) every request is made in, sent as the
+    /// `anthropic-workspace-id` header on the Messages and Files APIs. An API
+    /// key scoped to the Anthropic organization (not to one workspace) needs
+    /// it on every request. This is a static fallback for single-tenant use;
+    /// a multi-tenant app sets it per run on a copy of the config (the way
+    /// it swaps `api_key`).
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -170,6 +178,7 @@ impl Default for AnthropicSettings {
             cache_ttl: None,
             api_version: None,
             max_retries: None,
+            workspace_id: None,
         }
     }
 }
